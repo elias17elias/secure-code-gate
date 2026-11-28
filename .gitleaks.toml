@@ -1,0 +1,10 @@
+title = "Secure Code Gate Gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "test-api-token"
+description = "Detects fake test API tokens"
+regex = '''TEST_API_TOKEN_[A-Za-z0-9]{20}'''
+keywords = ["TEST_API_TOKEN"]
