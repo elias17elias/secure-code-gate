@@ -6,6 +6,255 @@ on:
 permissions: {}
 
 jobs:
+  secrets:
+    name: Secrets scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      scan_status: ${{ steps.scan.outputs.scan_status }}
+      findings_count: ${{ steps.scan.outputs.findings_count }}
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select commits to scan
+        id: range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+          elif [[ "$EVENT_NAME" == "push" && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
+            base="$PUSH_BEFORE_SHA"
+            head="$PUSH_SHA"
+          else
+            # New branch, schedule, manual run: scan the full history once.
+            {
+              echo "log_opts=--all --diff-merges=first-parent"
+              echo "config_ref=$PUSH_SHA"
+              echo "range=full-history"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The scan commit range is missing or invalid."
+            exit 1
+          fi
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null \
+             || ! git cat-file -e "${head}^{commit}" 2>/dev/null; then
+            echo "::error::The scan commit range is unavailable; refusing to scan partial history."
+            exit 1
+          fi
+
+          {
+            echo "log_opts=--diff-merges=first-parent ${base}..${head}"
+            echo "config_ref=$base"
+            echo "range=${base}..${head}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Gitleaks (pinned, checksum-verified)
+        id: install
+        env:
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+          archive="$RUNNER_TEMP/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          install_dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$install_dir"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$GITLEAKS_SHA256" "$archive" | sha256sum --check --status
+          tar --extract --gzip --file "$archive" --directory "$install_dir" gitleaks
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/gitleaks" version
+
+          echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Load trusted Gitleaks config from the base commit
+        env:
+          CONFIG_REF: ${{ steps.range.outputs.config_ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$CONFIG_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid config reference."
+            exit 1
+          fi
+
+          # Config and ignore files come from the base, never from the PR's changes.
+          if git cat-file -e "${CONFIG_REF}:.gitleaks.toml" 2>/dev/null; then
+            git show "${CONFIG_REF}:.gitleaks.toml" > "$RUNNER_TEMP/gitleaks.toml"
+          else
+            printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/gitleaks.toml"
+          fi
+
+          if git cat-file -e "${CONFIG_REF}:.gitleaksignore" 2>/dev/null; then
+            git show "${CONFIG_REF}:.gitleaksignore" > "$RUNNER_TEMP/gitleaksignore"
+          else
+            : > "$RUNNER_TEMP/gitleaksignore"
+          fi
+
+      - name: Scan Git history
+        id: scan
+        env:
+          LOG_OPTS: ${{ steps.range.outputs.log_opts }}
+          SCAN_RANGE: ${{ steps.range.outputs.range }}
+          EVENT_NAME: ${{ github.event_name }}
+          INSTALL_STARTED: ${{ steps.install.outputs.started }}
+          INSTALL_FINISHED: ${{ steps.install.outputs.finished }}
+        run: |
+          set -uo pipefail
+
+          out_dir="$RUNNER_TEMP/secrets-scan"     # uploaded
+          raw_dir="$RUNNER_TEMP/gitleaks-raw"     # never uploaded, always deleted
+          if ! mkdir -p "$out_dir" "$raw_dir"; then
+            echo "::error::Could not create the scan working directories."
+            exit 1
+          fi
+          trap 'rm -rf "$raw_dir"' EXIT
+          raw="$raw_dir/report.json"
+          log="$raw_dir/gitleaks.log"
+
+          code=null   # stays null until Gitleaks has actually run
+          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          write_status() {  # $1 = status, $2 = findings count
+            jq -n \
+              --arg status "$1" --argjson findings "$2" \
+              --arg version "$GITLEAKS_VERSION" --arg range "$SCAN_RANGE" \
+              --arg event "$EVENT_NAME" --arg commit "$GITHUB_SHA" \
+              --argjson exit_code "$code" \
+              --arg install_started "$INSTALL_STARTED" \
+              --arg install_finished "$INSTALL_FINISHED" \
+              --arg scan_started "$scan_started" \
+              --arg scan_finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{scanner:"gitleaks", version:$version, status:$status, findings:$findings,
+                exit_code:$exit_code, output_path:"findings.json",
+                install_started:$install_started, install_finished:$install_finished,
+                scan_started:$scan_started, scan_finished:$scan_finished,
+                scan_range:$range, event:$event, commit:$commit}' \
+              > "$out_dir/status.json.tmp" \
+              || { rm -f "$out_dir/status.json.tmp"; return 1; }
+
+            mv -f "$out_dir/status.json.tmp" "$out_dir/status.json" \
+              || { rm -f "$out_dir/status.json.tmp"; return 1; }
+
+            # Outputs are set only after the status record exists on disk.
+            echo "scan_status=$1" >> "$GITHUB_OUTPUT" || return 1
+            echo "findings_count=$2" >> "$GITHUB_OUTPUT" || return 1
+          }
+
+          fail() {
+            rm -f "$out_dir/findings.json"
+            write_status error 0 || echo "::error::Could not write the status record."
+            echo "::error::$1"
+            exit 1
+          }
+
+          gitleaks git \
+            --config "$RUNNER_TEMP/gitleaks.toml" \
+            --gitleaks-ignore-path "$RUNNER_TEMP/gitleaksignore" \
+            --ignore-gitleaks-allow \
+            --redact=100 \
+            --exit-code 2 \
+            --log-level error \
+            --no-banner \
+            --report-format json \
+            --report-path "$raw" \
+            --log-opts="$LOG_OPTS" \
+            > "$log" 2>&1
+          code=$?
+
+          case "$code" in
+            0|2) ;;
+            *)
+              fail "Gitleaks failed with exit code ${code}; $(wc -c < "$log") diagnostic bytes were withheld."
+              ;;
+          esac
+
+          if [[ ! -s "$raw" ]]; then
+            [[ "$code" -eq 2 ]] && fail "Gitleaks reported findings but wrote no report."
+            echo '[]' > "$raw"
+          fi
+
+          # Strict structure validation. jq output and errors are discarded so that
+          # nothing from the report can reach the log. Unknown extra fields are
+          # allowed (Gitleaks emits Match, Line, etc.) because they are never copied.
+          if ! jq -e --arg sha_re '^[0-9a-f]{40,64}$' '
+                def nonempty: type == "string" and length > 0;
+                def lineno: type == "number" and . >= 1 and . == floor;
+                type == "array" and all(.[];
+                  type == "object"
+                  and (.RuleID | nonempty)
+                  and (.Description | type == "string")
+                  and (.File | nonempty)
+                  and (.StartLine | lineno)
+                  and (.EndLine | lineno)
+                  and (.EndLine >= .StartLine)
+                  and (.Commit | type == "string" and test($sha_re))
+                  and (.Date | type == "string")
+                  and (.Fingerprint | nonempty)
+                  and ((.Tags == null) or (.Tags | type == "array" and all(.[]; type == "string")))
+                  and ((.Secret == null) or (.Secret == "REDACTED"))
+                )' "$raw" > /dev/null 2>&1; then
+            fail "The Gitleaks JSON report failed structure validation."
+          fi
+
+          # Allowlist projection: Secret, Match, Line and commit Message are never copied.
+          if ! jq '[ .[] | {
+                rule_id: .RuleID, description: .Description,
+                file: .File, start_line: .StartLine, end_line: .EndLine,
+                commit: .Commit, date: .Date, fingerprint: .Fingerprint,
+                tags: (.Tags // []) } ]' "$raw" > "$out_dir/findings.json" 2>/dev/null; then
+            fail "Could not produce the sanitized findings report."
+          fi
+
+          if ! count=$(jq 'length' "$out_dir/findings.json" 2>/dev/null) \
+             || [[ ! "$count" =~ ^[0-9]+$ ]]; then
+            fail "Could not count the sanitized findings."
+          fi
+
+          # Exit code and report must agree, otherwise something is wrong.
+          if [[ "$code" -eq 2 && "$count" -eq 0 ]] || [[ "$code" -eq 0 && "$count" -gt 0 ]]; then
+            fail "Gitleaks exit code ${code} does not match ${count} reported findings."
+          fi
+
+          if [[ "$code" -eq 2 ]]; then status="findings"; else status="clean"; fi
+          if ! write_status "$status" "$count"; then
+            rm -f "$out_dir/findings.json" "$out_dir/status.json"
+            echo "::error::Could not write the status record."
+            exit 1
+          fi
+          echo "Gitleaks finished: status=${status}, findings=${count}. Details are in the sanitized artifact only."
+
+      - name: Upload scan results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: secrets-scan
+          path: ${{ runner.temp }}/secrets-scan
+          if-no-files-found: warn
+          retention-days: 7
+
   gate:
     name: Secure Code Gate
     runs-on: ubuntu-latest
