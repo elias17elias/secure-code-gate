@@ -170,7 +170,10 @@ jobs:
             exit 1
           }
 
-          gitleaks git \
+          # Capture the exit code without letting a non-zero status abort the step.
+          # A command used as an `if` condition never triggers `set -e`, and in the
+          # else branch $? is that command's own exit status.
+          if gitleaks git \
             --config "$RUNNER_TEMP/gitleaks.toml" \
             --gitleaks-ignore-path "$RUNNER_TEMP/gitleaksignore" \
             --ignore-gitleaks-allow \
@@ -181,9 +184,14 @@ jobs:
             --report-format json \
             --report-path "$raw" \
             --log-opts="$LOG_OPTS" \
-            > "$log" 2>&1
-          code=$?
+            > "$log" 2>&1; then
+            code=0
+          else
+            code=$?
+          fi
 
+          # 0 = clean, 2 = findings (set by --exit-code 2), anything else
+          # (1, 126, 127, 137, ...) = scanner error.
           case "$code" in
             0|2) ;;
             *)
