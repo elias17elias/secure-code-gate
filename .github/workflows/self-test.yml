@@ -1,0 +1,13 @@
+name: Secure Code Gate Self-Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  self-test:
+    name: Call reusable security gate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/gate.yml
