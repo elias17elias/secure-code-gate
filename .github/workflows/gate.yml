@@ -1,0 +1,14 @@
+name: Secure Code Gate
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  gate:
+    name: Secure Code Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify reusable workflow entry point
+        run: echo "Reusable Secure Code Gate workflow is available"
