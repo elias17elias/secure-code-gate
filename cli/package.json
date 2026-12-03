@@ -1,0 +1,19 @@
+{
+  "name": "secure-code-gate-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "secure-code-gate": "./src/index.js"
+  },
+  "scripts": {
+    "dev": "node src/index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "commander": "^15.1.0"
+  }
+}

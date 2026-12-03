@@ -257,36 +257,11 @@ jobs:
             echo '[]' > "$raw"
           fi
 
-          # Strict structure validation. jq output and errors are discarded so that
-          # nothing from the report can reach the log. Unknown extra fields are
-          # allowed (Gitleaks emits Match, Line, etc.) because they are never copied.
-          if ! jq -e --arg sha_re '^[0-9a-f]{40,64}$' '
-                def nonempty: type == "string" and length > 0;
-                def lineno: type == "number" and . >= 1 and . == floor;
-                type == "array" and all(.[];
-                  type == "object"
-                  and (.RuleID | nonempty)
-                  and (.Description | type == "string")
-                  and (.File | nonempty)
-                  and (.StartLine | lineno)
-                  and (.EndLine | lineno)
-                  and (.EndLine >= .StartLine)
-                  and (.Commit | type == "string" and test($sha_re))
-                  and (.Date | type == "string")
-                  and (.Fingerprint | nonempty)
-                  and ((.Tags == null) or (.Tags | type == "array" and all(.[]; type == "string")))
-                  and ((.Secret == null) or (.Secret == "REDACTED"))
-                )' "$raw" > /dev/null 2>&1; then
-            fail "The Gitleaks JSON report failed structure validation."
-          fi
-
-          # Allowlist projection: Secret, Match, Line and commit Message are never copied.
-          if ! jq '[ .[] | {
-                rule_id: .RuleID, description: .Description,
-                file: .File, start_line: .StartLine, end_line: .EndLine,
-                commit: .Commit, date: .Date, fingerprint: .Fingerprint,
-                tags: (.Tags // []) } ]' "$raw" > "$out_dir/findings.json" 2>/dev/null; then
-            fail "Could not produce the sanitized findings report."
+          # The provider checkout contains the same processor used by the CLI.
+          # Suppress all adapter output so raw report data cannot reach workflow logs.
+          if ! node .gate-provider/cli/src/gitleaks/process-report-file.js \
+            "$raw" "$out_dir/findings.json" > /dev/null 2>&1; then
+            fail "The Gitleaks report failed validation or processing."
           fi
 
           if ! count=$(jq 'length' "$out_dir/findings.json" 2>/dev/null) \
