@@ -1,0 +1,242 @@
+rules:
+  - id: javascript.security.insecure-cookie-flags
+    languages:
+      - javascript
+      - typescript
+    severity: WARNING
+    message: "Cookie security configuration requires review. Check httpOnly, secure, and sameSite attributes."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"
+        - "CWE-1004: Sensitive Cookie Without 'HttpOnly' Flag"
+        - "CWE-1275: Sensitive Cookie with Improper SameSite Attribute"
+      confidence: LOW
+      likelihood: MEDIUM
+      impact: MEDIUM
+      subcategory:
+        - vuln
+      technology:
+        - javascript
+        - typescript
+        - express
+      vulnerability_class:
+        - Insecure Cookie Configuration
+    patterns:
+      - pattern-either:
+          # Common raw Set-Cookie header usage (kept separate from res.cookie()).
+          - patterns:
+              - pattern-either:
+                  - pattern: '$RES.setHeader($HEADER, "$COOKIE")'
+                  - pattern: '$RES.setHeader($HEADER, ["$COOKIE", ...])'
+                  - pattern: '$RES.setHeader($HEADER, [..., "$COOKIE", ...])'
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+              - metavariable-regex:
+                  metavariable: $HEADER
+                  regex: "(?i)^['\"]?set-cookie['\"]?$"
+              - metavariable-regex:
+                  metavariable: $COOKIE
+                  regex: "(?i)^(?!.*(?:^|;)[ \t]*httponly(?:[ \t]*=[^;]*)?(?:[ \t]*(?:;|$))).*$"
+          - patterns:
+              - pattern-either:
+                  - pattern: '$RES.setHeader($HEADER, "$COOKIE")'
+                  - pattern: '$RES.setHeader($HEADER, ["$COOKIE", ...])'
+                  - pattern: '$RES.setHeader($HEADER, [..., "$COOKIE", ...])'
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+              - metavariable-regex:
+                  metavariable: $HEADER
+                  regex: "(?i)^['\"]?set-cookie['\"]?$"
+              - metavariable-regex:
+                  metavariable: $COOKIE
+                  regex: "(?i)^(?!.*(?:^|;)[ \t]*secure(?:[ \t]*=[^;]*)?(?:[ \t]*(?:;|$))).*$"
+          - patterns:
+              - pattern-either:
+                  - pattern: '$RES.setHeader($HEADER, "$COOKIE")'
+                  - pattern: '$RES.setHeader($HEADER, ["$COOKIE", ...])'
+                  - pattern: '$RES.setHeader($HEADER, [..., "$COOKIE", ...])'
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+              - metavariable-regex:
+                  metavariable: $HEADER
+                  regex: "(?i)^['\"]?set-cookie['\"]?$"
+              - metavariable-regex:
+                  metavariable: $COOKIE
+                  regex: "(?i)^(?!.*(?:^|;)[ \t]*samesite(?:[ \t]*=[^;]*)?(?:[ \t]*(?:;|$))).*$"
+
+          # Calls without an options object.
+          - patterns:
+              - pattern: $RES.cookie($NAME, $VALUE)
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+
+          # Inline options with missing or insecure attributes.
+          - patterns:
+              - pattern-either:
+                  - patterns:
+                      - pattern: $RES.cookie($NAME, $VALUE, { ... })
+                      - pattern-not: '$RES.cookie($NAME, $VALUE, { ..., httpOnly: $HTTPONLY, ... })'
+                  - pattern: '$RES.cookie($NAME, $VALUE, { ..., httpOnly: false, ... })'
+                  - patterns:
+                      - pattern: $RES.cookie($NAME, $VALUE, { ... })
+                      - pattern-not: '$RES.cookie($NAME, $VALUE, { ..., secure: $SECURE, ... })'
+                  - pattern: '$RES.cookie($NAME, $VALUE, { ..., secure: false, ... })'
+                  - patterns:
+                      - pattern: $RES.cookie($NAME, $VALUE, { ... })
+                      - pattern-not: '$RES.cookie($NAME, $VALUE, { ..., sameSite: $SAMESITE, ... })'
+                  - pattern: '$RES.cookie($NAME, $VALUE, { ..., sameSite: false, ... })'
+                  - patterns:
+                      - pattern: '$RES.cookie($NAME, $VALUE, { ..., sameSite: "none", ... })'
+                      - pattern-not: '$RES.cookie($NAME, $VALUE, { ..., secure: true, ... })'
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+
+          # Direct same-file const options objects.
+          - patterns:
+              - pattern-inside: |
+                  const $OPTIONS = { ... };
+                  ...
+              - pattern: $RES.cookie($NAME, $VALUE, $OPTIONS)
+              - pattern-either:
+                  - patterns:
+                      - pattern-inside: |
+                          const $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          const $OPTIONS = { ..., httpOnly: $HTTPONLY, ... };
+                          ...
+                  - pattern-inside: |
+                      const $OPTIONS = { ..., httpOnly: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          const $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          const $OPTIONS = { ..., secure: $SECURE, ... };
+                          ...
+                  - pattern-inside: |
+                      const $OPTIONS = { ..., secure: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          const $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          const $OPTIONS = { ..., sameSite: $SAMESITE, ... };
+                          ...
+                  - pattern-inside: |
+                      const $OPTIONS = { ..., sameSite: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          const $OPTIONS = { ..., sameSite: "none", ... };
+                          ...
+                      - pattern-not-inside: |
+                          const $OPTIONS = { ..., secure: true, ... };
+                          ...
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+
+          # Direct same-file let options objects.
+          - patterns:
+              - pattern-inside: |
+                  let $OPTIONS = { ... };
+                  ...
+              - pattern: $RES.cookie($NAME, $VALUE, $OPTIONS)
+              - pattern-either:
+                  - patterns:
+                      - pattern-inside: |
+                          let $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          let $OPTIONS = { ..., httpOnly: $HTTPONLY, ... };
+                          ...
+                  - pattern-inside: |
+                      let $OPTIONS = { ..., httpOnly: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          let $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          let $OPTIONS = { ..., secure: $SECURE, ... };
+                          ...
+                  - pattern-inside: |
+                      let $OPTIONS = { ..., secure: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          let $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          let $OPTIONS = { ..., sameSite: $SAMESITE, ... };
+                          ...
+                  - pattern-inside: |
+                      let $OPTIONS = { ..., sameSite: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          let $OPTIONS = { ..., sameSite: "none", ... };
+                          ...
+                      - pattern-not-inside: |
+                          let $OPTIONS = { ..., secure: true, ... };
+                          ...
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"
+
+          # Direct same-file var options objects.
+          - patterns:
+              - pattern-inside: |
+                  var $OPTIONS = { ... };
+                  ...
+              - pattern: $RES.cookie($NAME, $VALUE, $OPTIONS)
+              - pattern-either:
+                  - patterns:
+                      - pattern-inside: |
+                          var $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          var $OPTIONS = { ..., httpOnly: $HTTPONLY, ... };
+                          ...
+                  - pattern-inside: |
+                      var $OPTIONS = { ..., httpOnly: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          var $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          var $OPTIONS = { ..., secure: $SECURE, ... };
+                          ...
+                  - pattern-inside: |
+                      var $OPTIONS = { ..., secure: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          var $OPTIONS = { ... };
+                          ...
+                      - pattern-not-inside: |
+                          var $OPTIONS = { ..., sameSite: $SAMESITE, ... };
+                          ...
+                  - pattern-inside: |
+                      var $OPTIONS = { ..., sameSite: false, ... };
+                      ...
+                  - patterns:
+                      - pattern-inside: |
+                          var $OPTIONS = { ..., sameSite: "none", ... };
+                          ...
+                      - pattern-not-inside: |
+                          var $OPTIONS = { ..., secure: true, ... };
+                          ...
+              - metavariable-regex:
+                  metavariable: $RES
+                  regex: "(?i)^(res|response|reply|resobj)$"

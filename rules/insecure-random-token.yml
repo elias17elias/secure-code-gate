@@ -1,0 +1,68 @@
+rules:
+  - id: javascript.security.insecure-random-token
+    languages:
+      - javascript
+      - typescript
+    severity: WARNING
+    message: >-
+      Security-sensitive value uses Math.random() or a millisecond timestamp
+      source. Use a cryptographically secure source such as crypto.randomBytes()
+      or crypto.randomUUID() instead.
+    metadata:
+      category: security
+      cwe:
+        - "CWE-330: Use of Insufficiently Random Values"
+      confidence: LOW
+      likelihood: MEDIUM
+      impact: HIGH
+      subcategory:
+        - vuln
+      technology:
+        - javascript
+        - typescript
+      vulnerability_class:
+        - Insufficiently Random Values
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern: const $IDENT = <... Math.random() ...>;
+                  - pattern: let $IDENT = <... Math.random() ...>;
+                  - pattern: var $IDENT = <... Math.random() ...>;
+                  - pattern: const $IDENT = <... Date.now() ...>;
+                  - pattern: let $IDENT = <... Date.now() ...>;
+                  - pattern: var $IDENT = <... Date.now() ...>;
+                  - pattern: const $IDENT = new Date().getTime();
+                  - pattern: let $IDENT = new Date().getTime();
+                  - pattern: var $IDENT = new Date().getTime();
+                  - pattern: const $IDENT = new Date().valueOf();
+                  - pattern: let $IDENT = new Date().valueOf();
+                  - pattern: var $IDENT = new Date().valueOf();
+                  - pattern: $IDENT = <... Math.random() ...>;
+                  - pattern: $IDENT = <... Date.now() ...>;
+                  - pattern: $IDENT = new Date().getTime();
+                  - pattern: $IDENT = new Date().valueOf();
+                  - pattern: $OBJECT.$IDENT = <... Math.random() ...>;
+                  - pattern: $OBJECT.$IDENT = <... Date.now() ...>;
+                  - pattern: $OBJECT.$IDENT = new Date().getTime();
+                  - pattern: $OBJECT.$IDENT = new Date().valueOf();
+                  - pattern: '<... { ..., $IDENT: <... Math.random() ...>, ... } ...>'
+                  - pattern: '<... { ..., $IDENT: <... Date.now() ...>, ... } ...>'
+                  - pattern: '<... { ..., $IDENT: new Date().getTime(), ... } ...>'
+                  - pattern: '<... { ..., $IDENT: new Date().valueOf(), ... } ...>'
+                  - pattern: '<... { ..., [$IDENT]: <... Math.random() ...>, ... } ...>'
+                  - pattern: '<... { ..., [$IDENT]: <... Date.now() ...>, ... } ...>'
+                  - pattern: '<... { ..., [$IDENT]: new Date().getTime(), ... } ...>'
+                  - pattern: '<... { ..., [$IDENT]: new Date().valueOf(), ... } ...>'
+              - metavariable-regex:
+                  metavariable: $IDENT
+                  regex: "(?i)^['\"]?(token|authtoken|accesstoken|refreshtoken|sessiontoken|sessionid|jwt|apikey|secret|resettoken|passwordresettoken|verificationtoken|verificationcode|otp|confirmationcode|recoverycode|csrftoken|nonce|state|challenge|invitetoken)['\"]?$"
+          - patterns:
+              - pattern-either:
+                  - pattern: '$FUNC(..., <... Math.random() ...>, ...)'
+                  - pattern: '$FUNC(..., <... Date.now() ...>, ...)'
+                  - pattern: '$FUNC(..., <... new Date().getTime() ...>, ...)'
+                  - pattern: '$FUNC(..., <... new Date().valueOf() ...>, ...)'
+              - metavariable-regex:
+                  metavariable: $FUNC
+                  regex: "(?i)(^|\\.)(create|generate|issue|make)[a-z0-9_]*(token|jwt|apikey|secret|sessionid|verificationcode|otp|confirmationcode|recoverycode|csrftoken|nonce|state|challenge)$"

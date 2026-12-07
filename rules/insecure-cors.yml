@@ -1,0 +1,170 @@
+rules:
+  - id: javascript.security.insecure-cors
+    languages:
+      - javascript
+      - typescript
+    severity: WARNING
+    message: "Permissive CORS configuration requires review."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      confidence: LOW
+      likelihood: MEDIUM
+      impact: MEDIUM
+      subcategory:
+        - vuln
+      technology:
+        - javascript
+        - typescript
+      vulnerability_class:
+        - CORS Misconfiguration
+    patterns:
+      - pattern-either:
+          # ESM default import and aliases
+          - patterns:
+              - pattern-inside: |
+                  import $CORS from "cors";
+                  ...
+              - pattern-not-inside: |
+                  {
+                    function $CORS(...) {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-either:
+                  - pattern: "$APP.use(..., $CORS(), ...)"
+                  - pattern: '$APP.use(..., $CORS({ ..., origin: "*", ... }), ...)'
+                  - pattern: "$APP.use(..., $CORS({ ..., origin: true, ... }), ...)"
+                  - patterns:
+                      - pattern: $APP.$METHOD(..., $CORS(), ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+                  - patterns:
+                      - pattern: '$APP.$METHOD(..., $CORS({ ..., origin: "*", ... }), ...)'
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+                  - patterns:
+                      - pattern: "$APP.$METHOD(..., $CORS({ ..., origin: true, ... }), ...)"
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+          # CommonJS require and aliases
+          - patterns:
+              - pattern-inside: |
+                  const $CORS = require("cors");
+                  ...
+              - pattern-not-inside: |
+                  {
+                    function $CORS(...) {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-either:
+                  - pattern: "$APP.use(..., $CORS(), ...)"
+                  - pattern: '$APP.use(..., $CORS({ ..., origin: "*", ... }), ...)'
+                  - pattern: "$APP.use(..., $CORS({ ..., origin: true, ... }), ...)"
+                  - patterns:
+                      - pattern: $APP.$METHOD(..., $CORS(), ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+                  - patterns:
+                      - pattern: '$APP.$METHOD(..., $CORS({ ..., origin: "*", ... }), ...)'
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+                  - patterns:
+                      - pattern: "$APP.$METHOD(..., $CORS({ ..., origin: true, ... }), ...)"
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+          # Same-file const options objects passed directly to cors()
+          - patterns:
+              - pattern-inside: |
+                  import $CORS from "cors";
+                  ...
+              - pattern-not-inside: |
+                  {
+                    function $CORS(...) {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-inside: |
+                  const $OPTIONS = { ..., origin: "*", ... };
+                  ...
+              - pattern-either:
+                  - pattern: $APP.use(..., $CORS($OPTIONS), ...)
+                  - patterns:
+                      - pattern: $APP.$METHOD(..., $CORS($OPTIONS), ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+          - patterns:
+              - pattern-inside: |
+                  import $CORS from "cors";
+                  ...
+              - pattern-not-inside: |
+                  {
+                    function $CORS(...) {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-inside: |
+                  const $OPTIONS = { ..., origin: true, ... };
+                  ...
+              - pattern-either:
+                  - pattern: $APP.use(..., $CORS($OPTIONS), ...)
+                  - patterns:
+                      - pattern: $APP.$METHOD(..., $CORS($OPTIONS), ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+          - patterns:
+              - pattern-inside: |
+                  const $CORS = require("cors");
+                  ...
+              - pattern-not-inside: |
+                  {
+                    function $CORS(...) {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-inside: |
+                  const $OPTIONS = { ..., origin: "*", ... };
+                  ...
+              - pattern-either:
+                  - pattern: $APP.use(..., $CORS($OPTIONS), ...)
+                  - patterns:
+                      - pattern: $APP.$METHOD(..., $CORS($OPTIONS), ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
+          - patterns:
+              - pattern-inside: |
+                  const $CORS = require("cors");
+                  ...
+              - pattern-not-inside: |
+                  {
+                    function $CORS(...) {
+                      ...
+                    }
+                    ...
+                  }
+              - pattern-inside: |
+                  const $OPTIONS = { ..., origin: true, ... };
+                  ...
+              - pattern-either:
+                  - pattern: $APP.use(..., $CORS($OPTIONS), ...)
+                  - patterns:
+                      - pattern: $APP.$METHOD(..., $CORS($OPTIONS), ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: "(?i)^(get|post|put|patch|delete|options|all)$"
