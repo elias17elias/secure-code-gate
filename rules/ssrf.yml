@@ -1,0 +1,440 @@
+rules:
+  - id: javascript.express.ssrf
+    languages:
+      - javascript
+      - typescript
+    mode: taint
+    severity: ERROR
+    message: >-
+      Untrusted HTTP request data reaches the URL or host of an outbound HTTP
+      request (SSRF). An attacker can make the server call internal services or
+      cloud metadata endpoints. Build the URL from a fixed scheme and host, check
+      the parsed hostname against an allowlist, block private and link-local
+      addresses, and disable redirects.
+    metadata:
+      category: security
+      cwe:
+        - "CWE-918: Server-Side Request Forgery (SSRF)"
+      owasp:
+        - "A10:2021 - Server-Side Request Forgery (SSRF)"
+      confidence: HIGH
+      impact: HIGH
+      likelihood: MEDIUM
+      technology:
+        - javascript
+        - express
+
+    # ------------------------------------------------------------------
+    # SOURCES: req/request .query, .params, .body inside an Express handler
+    # ------------------------------------------------------------------
+    pattern-sources:
+      # req.query / req.params / req.body (also req.query.url, req.body["url"])
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: "^(req|request|r)$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => $EXPR
+                - pattern: |
+                    async ($REQ, ...) => $EXPR
+
+      # const { query } = req;   const { body: payload } = req;
+      - patterns:
+          - pattern: $VALUE
+          - pattern-inside: |
+              const { ..., $KEY: $VALUE, ... } = $REQ;
+              ...
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: "^(query|params|body)$"
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: "^(req|request|r)$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => $EXPR
+                - pattern: |
+                    async ($REQ, ...) => $EXPR
+
+      # const r = req;   r.query.url
+      - patterns:
+          - pattern-either:
+              - pattern: $ALIAS.query
+              - pattern: $ALIAS.params
+              - pattern: $ALIAS.body
+          - pattern-inside: |
+              const $ALIAS = $REQ;
+              ...
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: "^(req|request|r)$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => $EXPR
+                - pattern: |
+                    async ($REQ, ...) => $EXPR
+
+      # One additional object-alias hop is supported; taint propagation handles
+      # aliases of values after the request property has been read.
+      - patterns:
+          - pattern-either:
+              - pattern: $ALIAS.query
+              - pattern: $ALIAS.params
+              - pattern: $ALIAS.body
+          - pattern-inside: |
+              const $ALIAS1 = $REQ;
+              ...
+              const $ALIAS = $ALIAS1;
+              ...
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: "^(req|request|r)$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function($REQ, ...) {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async ($REQ, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    ($REQ, ...) => $EXPR
+                - pattern: |
+                    async ($REQ, ...) => $EXPR
+    # ------------------------------------------------------------------
+    # SANITIZERS: fixed-origin string construction only. It does not account
+    # for redirects or behavior in downstream clients that can change destinations.
+    # ------------------------------------------------------------------
+    pattern-sanitizers:
+      # Require a literal origin and path/query/fragment separator before dynamic
+      # data. This intentionally does not trust a dynamic hostname or URL parser.
+      - patterns:
+          - pattern: $EXPR
+          - metavariable-regex:
+              metavariable: $EXPR
+              regex: "^\\s*(?:[\"']https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?[/?#][^\"'\\\\]*[\"']\\s*\\+|`https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?[/?#][^`]*\\$\\{)"
+
+      # Deliberately do not sanitize hostname allowlist checks. Static patterns
+      # cannot reliably prove the list is trusted, the check succeeded, and the
+      # exact checked URL reaches the sink only on the successful path.
+
+    # ------------------------------------------------------------------
+    # SINKS: only the URL / host argument of an outbound request
+    # ------------------------------------------------------------------
+    pattern-sinks:
+      # HTTP client imported as a default, namespace or require() binding.
+      - patterns:
+          - pattern-either:
+              # got(url)   axios(url)   fetch(url)   request(url)
+              - patterns:
+                  - pattern: $CLIENT($URL, ...)
+                  - pattern-not: $CLIENT({ ... }, ...)
+              # axios.get(url)   got.post(url)   https.request(url)   undici.fetch(url)
+              - patterns:
+                  - pattern: $CLIENT.$METHOD($URL, ...)
+                  - pattern-not: $CLIENT.$METHOD({ ... }, ...)
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: "^(get|post|put|patch|delete|del|head|options|request|fetch|stream)$"
+              # axios({ url })   got({ url })   request({ uri })
+              - patterns:
+                  - pattern: '$CLIENT({ ..., $KEY: $URL, ... }, ...)'
+                  - metavariable-regex:
+                      metavariable: $KEY
+                      regex: "^(url|uri|baseURL|baseUrl|prefixUrl|host|hostname)$"
+              # axios.request({ url })   http.request({ hostname })
+              - patterns:
+                  - pattern: '$CLIENT.$METHOD({ ..., $KEY: $URL, ... }, ...)'
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: "^(get|post|put|patch|delete|del|head|options|request|fetch|stream)$"
+                  - metavariable-regex:
+                      metavariable: $KEY
+                      regex: "^(url|uri|baseURL|baseUrl|prefixUrl|host|hostname)$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CLIENT = require("$MOD");
+                    ...
+                - pattern: |
+                    import $CLIENT from "$MOD";
+                    ...
+                - pattern: |
+                    import * as $CLIENT from "$MOD";
+                    ...
+          - metavariable-regex:
+              metavariable: $MOD
+              regex: "^((node:)?https?|axios|got|ky|node-fetch|cross-fetch|isomorphic-fetch|needle|request|superagent|undici)$"
+          - focus-metavariable: $URL
+
+      # Undici request options use `origin` as the destination.
+      - patterns:
+          - pattern: '$CLIENT.request({ ..., origin: $URL, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CLIENT = require("undici");
+                    ...
+                - pattern: |
+                    import $CLIENT from "undici";
+                    ...
+                - pattern: |
+                    import * as $CLIENT from "undici";
+                    ...
+          - focus-metavariable: $URL
+
+      # Methods on an Axios instance are outbound requests, unlike create().
+      - patterns:
+          - pattern: $INSTANCE.$METHOD($URL, ...)
+          - pattern-not: $INSTANCE.$METHOD({ ... }, ...)
+          - pattern-inside: |
+              const $INSTANCE = $AXIOS.create(...);
+              ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $AXIOS = require("axios");
+                    ...
+                - pattern: |
+                    import $AXIOS from "axios";
+                    ...
+                - pattern: |
+                    import * as $AXIOS from "axios";
+                    ...
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: "^(get|post|put|patch|delete|request)$"
+          - focus-metavariable: $URL
+
+      - patterns:
+          - pattern: '$INSTANCE.request({ ..., $KEY: $URL, ... }, ...)'
+          - pattern-inside: |
+              const $INSTANCE = $AXIOS.create(...);
+              ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $AXIOS = require("axios");
+                    ...
+                - pattern: |
+                    import $AXIOS from "axios";
+                    ...
+                - pattern: |
+                    import * as $AXIOS from "axios";
+                    ...
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: "^(url|uri|baseURL|baseUrl|host|hostname)$"
+          - focus-metavariable: $URL
+
+      # Named imports: import { request } from "undici";  const { get } = require("https");
+      - patterns:
+          - pattern: $FN($URL, ...)
+          - pattern-not: $FN({ ... }, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    import { ..., $FN, ... } from "$MOD";
+                    ...
+                - pattern: |
+                    const { ..., $FN, ... } = require("$MOD");
+                    ...
+          - metavariable-regex:
+              metavariable: $FN
+              regex: "^(get|request|fetch|stream)$"
+          - metavariable-regex:
+              metavariable: $MOD
+              regex: "^((node:)?https?|undici)$"
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern: '$FN({ ..., $KEY: $URL, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    import { ..., $FN, ... } from "$MOD";
+                    ...
+                - pattern: |
+                    const { ..., $FN, ... } = require("$MOD");
+                    ...
+          - metavariable-regex:
+              metavariable: $FN
+              regex: "^(get|request|fetch|stream)$"
+          - metavariable-regex:
+              metavariable: $MOD
+              regex: "^((node:)?https?|undici)$"
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: "^(url|uri|baseURL|baseUrl|prefixUrl|host|hostname)$"
+          - focus-metavariable: $URL
+
+      # Undici's named request export also accepts `{ origin }` options.
+      - patterns:
+          - pattern: '$FN({ ..., origin: $URL, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    import { ..., $FN, ... } from "undici";
+                    ...
+                - pattern: |
+                    const { ..., $FN, ... } = require("undici");
+                    ...
+          - metavariable-regex:
+              metavariable: $FN
+              regex: "^request$"
+          - focus-metavariable: $URL
+
+      # Aliased named imports, including destructured CommonJS aliases.
+      - patterns:
+          - pattern: $FN($URL, ...)
+          - pattern-not: $FN({ ... }, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    import { ..., $IMPORTED as $FN, ... } from "$MOD";
+                    ...
+                - pattern: |
+                    const { ..., $IMPORTED: $FN, ... } = require("$MOD");
+                    ...
+          - metavariable-regex:
+              metavariable: $IMPORTED
+              regex: "^(get|request|fetch|stream)$"
+          - metavariable-regex:
+              metavariable: $MOD
+              regex: "^((node:)?https?|undici)$"
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern: '$FN({ ..., $KEY: $URL, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    import { ..., $IMPORTED as $FN, ... } from "$MOD";
+                    ...
+                - pattern: |
+                    const { ..., $IMPORTED: $FN, ... } = require("$MOD");
+                    ...
+          - metavariable-regex:
+              metavariable: $IMPORTED
+              regex: "^(get|request|fetch|stream)$"
+          - metavariable-regex:
+              metavariable: $MOD
+              regex: "^((node:)?https?|undici)$"
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: "^(url|uri|baseURL|baseUrl|prefixUrl|host|hostname)$"
+          - focus-metavariable: $URL
+
+      - patterns:
+          - pattern: '$FN({ ..., origin: $URL, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    import { ..., request as $FN, ... } from "undici";
+                    ...
+                - pattern: |
+                    const { ..., request: $FN, ... } = require("undici");
+                    ...
+          - focus-metavariable: $URL
+
+      # Global fetch (Node 18+, no import needed)
+      - patterns:
+          - pattern: fetch($URL, ...)
+          - pattern-not: fetch({ ... }, ...)
+          - focus-metavariable: $URL

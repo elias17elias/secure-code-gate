@@ -26,33 +26,33 @@ rules:
           - pattern-inside:
               pattern-either:
                 - pattern: |
-                    function $FUNC(req, res, ...) {
+                    function $FUNC(req, ...) {
                       ...
                     }
                 - pattern: |
-                    function(req, res, ...) {
+                    function(req, ...) {
                       ...
                     }
                 - pattern: |
-                    (req, res, ...) => {
+                    (req, ...) => {
                       ...
                     }
                 - pattern: |
-                    async function $FUNC(req, res, ...) {
+                    async function $FUNC(req, ...) {
                       ...
                     }
                 - pattern: |
-                    async function(req, res, ...) {
+                    async function(req, ...) {
                       ...
                     }
                 - pattern: |
-                    async (req, res, ...) => {
+                    async (req, ...) => {
                       ...
                     }
                 - pattern: |
-                    (req, res, ...) => $EXPR
+                    (req, ...) => $EXPR
                 - pattern: |
-                    async (req, res, ...) => $EXPR
+                    async (req, ...) => $EXPR
       - patterns:
           - pattern-either:
               - pattern: $REQUEST.query
@@ -64,33 +64,33 @@ rules:
           - pattern-inside:
               pattern-either:
                 - pattern: |
-                    function $FUNC(request, response, ...) {
+                    function $FUNC(request, ...) {
                       ...
                     }
                 - pattern: |
-                    function(request, response, ...) {
+                    function(request, ...) {
                       ...
                     }
                 - pattern: |
-                    (request, response, ...) => {
+                    (request, ...) => {
                       ...
                     }
                 - pattern: |
-                    async function $FUNC(request, response, ...) {
+                    async function $FUNC(request, ...) {
                       ...
                     }
                 - pattern: |
-                    async function(request, response, ...) {
+                    async function(request, ...) {
                       ...
                     }
                 - pattern: |
-                    async (request, response, ...) => {
+                    async (request, ...) => {
                       ...
                     }
                 - pattern: |
-                    (request, response, ...) => $EXPR
+                    (request, ...) => $EXPR
                 - pattern: |
-                    async (request, response, ...) => $EXPR
+                    async (request, ...) => $EXPR
       - patterns:
           - pattern: $VALUE
           - pattern-inside:
@@ -107,27 +107,27 @@ rules:
           - pattern-inside:
               pattern-either:
                 - pattern: |
-                    function $FUNC(req, res, ...) {
+                    function $FUNC(req, ...) {
                       ...
                     }
                 - pattern: |
-                    function(req, res, ...) {
+                    function(req, ...) {
                       ...
                     }
                 - pattern: |
-                    (req, res, ...) => {
+                    (req, ...) => {
                       ...
                     }
                 - pattern: |
-                    async function $FUNC(req, res, ...) {
+                    async function $FUNC(req, ...) {
                       ...
                     }
                 - pattern: |
-                    async function(req, res, ...) {
+                    async function(req, ...) {
                       ...
                     }
                 - pattern: |
-                    async (req, res, ...) => {
+                    async (req, ...) => {
                       ...
                     }
       - patterns:
@@ -146,27 +146,27 @@ rules:
           - pattern-inside:
               pattern-either:
                 - pattern: |
-                    function $FUNC(request, response, ...) {
+                    function $FUNC(request, ...) {
                       ...
                     }
                 - pattern: |
-                    function(request, response, ...) {
+                    function(request, ...) {
                       ...
                     }
                 - pattern: |
-                    (request, response, ...) => {
+                    (request, ...) => {
                       ...
                     }
                 - pattern: |
-                    async function $FUNC(request, response, ...) {
+                    async function $FUNC(request, ...) {
                       ...
                     }
                 - pattern: |
-                    async function(request, response, ...) {
+                    async function(request, ...) {
                       ...
                     }
                 - pattern: |
-                    async (request, response, ...) => {
+                    async (request, ...) => {
                       ...
                     }
       - patterns:
@@ -180,27 +180,27 @@ rules:
           - pattern-inside:
               pattern-either:
                 - pattern: |
-                    function $FUNC(req, res, ...) {
+                    function $FUNC(req, ...) {
                       ...
                     }
                 - pattern: |
-                    function(req, res, ...) {
+                    function(req, ...) {
                       ...
                     }
                 - pattern: |
-                    (req, res, ...) => {
+                    (req, ...) => {
                       ...
                     }
                 - pattern: |
-                    async function $FUNC(req, res, ...) {
+                    async function $FUNC(req, ...) {
                       ...
                     }
                 - pattern: |
-                    async function(req, res, ...) {
+                    async function(req, ...) {
                       ...
                     }
                 - pattern: |
-                    async (req, res, ...) => {
+                    async (req, ...) => {
                       ...
                     }
       - patterns:
@@ -214,27 +214,27 @@ rules:
           - pattern-inside:
               pattern-either:
                 - pattern: |
-                    function $FUNC(request, response, ...) {
+                    function $FUNC(request, ...) {
                       ...
                     }
                 - pattern: |
-                    function(request, response, ...) {
+                    function(request, ...) {
                       ...
                     }
                 - pattern: |
-                    (request, response, ...) => {
+                    (request, ...) => {
                       ...
                     }
                 - pattern: |
-                    async function $FUNC(request, response, ...) {
+                    async function $FUNC(request, ...) {
                       ...
                     }
                 - pattern: |
-                    async function(request, response, ...) {
+                    async function(request, ...) {
                       ...
                     }
                 - pattern: |
-                    async (request, response, ...) => {
+                    async (request, ...) => {
                       ...
                     }
     pattern-sinks:

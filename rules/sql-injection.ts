@@ -12,6 +12,15 @@ function typedDeclaration(req: any, res: any, next: any) {
   pool.query(`SELECT ${req.body.name}`);
 }
 
+function typedSingleParameter(req: any) {
+  // ruleid: javascript.security.sql-injection
+  pool.query(`SELECT ${req.query.name}`);
+}
+
+const typedSingleParameterArrow = (request: any) =>
+  // ruleid: javascript.security.sql-injection
+  pool.query(`SELECT ${request.params.id}`);
+
 function typedRequestNames(request: any, response: any) {
   // ruleid: javascript.security.sql-injection
   pool.query(`SELECT ${request.query.name}`);

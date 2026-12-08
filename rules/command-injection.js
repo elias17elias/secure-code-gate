@@ -36,6 +36,15 @@ function commandStringSinks(req, res) {
   processTools.exec(`tool ${req.query.argument}`);
 }
 
+function singleParameterCommand(req) {
+  // ruleid: javascript.security.command-injection
+  cp.exec(req.query.command);
+}
+
+const singleParameterCommandArrow = (request) =>
+  // ruleid: javascript.security.command-injection
+  cp.exec(request.body.command);
+
 function shellEnabledSinks(req, res) {
   // ruleid: javascript.security.command-injection
   cp.execFile(req.query.command, { shell: true });
@@ -149,8 +158,8 @@ function noSupportedSink(req, res) {
   console.log(req.query.command);
 }
 
-const outsideHandler = req => {
-  // ok: javascript.security.command-injection
+const singleParameterOutsideHandler = req => {
+  // ruleid: javascript.security.command-injection
   cp.exec(req.query.command);
 };
 

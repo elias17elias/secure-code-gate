@@ -8,6 +8,15 @@ function declarationSources(req, res) {
   pool.query(`SELECT ${req.body.name}`);
 }
 
+function singleParameterSource(req) {
+  // ruleid: javascript.security.sql-injection
+  pool.query(`SELECT ${req.query.name}`);
+}
+
+const singleParameterArrow = (request) =>
+  // ruleid: javascript.security.sql-injection
+  pool.query(`SELECT ${request.params.id}`);
+
 function requestNames(request, response, next) {
   // ruleid: javascript.security.sql-injection
   pool.query(`SELECT ${request.query.name}`);
