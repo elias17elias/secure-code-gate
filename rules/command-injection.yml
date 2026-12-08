@@ -1,0 +1,689 @@
+rules:
+  - id: javascript.security.command-injection
+    languages:
+      - javascript
+    mode: taint
+    severity: ERROR
+    message: >-
+      Untrusted HTTP request data reaches a child_process command executed by a
+      shell. Avoid building commands from request data and disable shell execution.
+    metadata:
+      category: security
+      cwe:
+        - "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+      confidence: HIGH
+      technology:
+        - javascript
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: "^req$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => $EXPR
+                - pattern: |
+                    async (req, res, ...) => $EXPR
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST.query
+              - pattern: $REQUEST.params
+              - pattern: $REQUEST.body
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: "^request$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => $EXPR
+                - pattern: |
+                    async (request, response, ...) => $EXPR
+      - patterns:
+          - pattern: $VALUE
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., query: $VALUE, ... } = req;
+                      ...
+                - pattern: |
+                    const { ..., params: $VALUE, ... } = req;
+                      ...
+                - pattern: |
+                    const { ..., body: $VALUE, ... } = req;
+                      ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (req, res, ...) => {
+                      ...
+                    }
+      - patterns:
+          - pattern: $VALUE
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., query: $VALUE, ... } = request;
+                      ...
+                - pattern: |
+                    const { ..., params: $VALUE, ... } = request;
+                      ...
+                - pattern: |
+                    const { ..., body: $VALUE, ... } = request;
+                      ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (request, response, ...) => {
+                      ...
+                    }
+      - patterns:
+          - pattern-either:
+              - pattern: $ALIAS.query
+              - pattern: $ALIAS.params
+              - pattern: $ALIAS.body
+          - pattern-inside: |
+              const $ALIAS = req;
+              ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (req, res, ...) => {
+                      ...
+                    }
+      - patterns:
+          - pattern-either:
+              - pattern: $ALIAS.query
+              - pattern: $ALIAS.params
+              - pattern: $ALIAS.body
+          - pattern-inside: |
+              const $ALIAS = request;
+              ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (request, response, ...) => {
+                      ...
+                    }
+    pattern-sinks:
+      - patterns:
+          - pattern: $CP.exec($COMMAND, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern: $CP.execSync($COMMAND, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern: $RUN($COMMAND, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., exec: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., exec as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern: $RUN($COMMAND, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execSync: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execSync as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern: exec($COMMAND, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., exec, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., exec, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern: execSync($COMMAND, ...)
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execSync, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execSync, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+
+      # Conditional sinks require literal shell: true in the inline options.
+      # A dynamically populated shell value (including an options variable) is not analyzed.
+      - patterns:
+          - pattern-either:
+              - pattern: '$CP.execFile($COMMAND, { ..., shell: true, ... }, ...)'
+              - pattern: '$CP.execFile($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$CP.execFileSync($COMMAND, { ..., shell: true, ... })'
+              - pattern: '$CP.execFileSync($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$CP.spawn($COMMAND, { ..., shell: true, ... })'
+              - pattern: '$CP.spawn($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$CP.spawnSync($COMMAND, { ..., shell: true, ... })'
+              - pattern: '$CP.spawnSync($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$RUN($COMMAND, { ..., shell: true, ... }, ...)'
+              - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFile: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFile as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$RUN($COMMAND, { ..., shell: true, ... })'
+              - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFileSync: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFileSync as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$RUN($COMMAND, { ..., shell: true, ... })'
+              - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawn: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawn as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: '$RUN($COMMAND, { ..., shell: true, ... })'
+              - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawnSync: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawnSync as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: 'execFile($COMMAND, { ..., shell: true, ... }, ...)'
+              - pattern: 'execFile($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFile, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFile, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: 'execFileSync($COMMAND, { ..., shell: true, ... })'
+              - pattern: 'execFileSync($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFileSync, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFileSync, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: 'spawn($COMMAND, { ..., shell: true, ... })'
+              - pattern: 'spawn($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawn, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawn, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+      - patterns:
+          - pattern-either:
+              - pattern: 'spawnSync($COMMAND, { ..., shell: true, ... })'
+              - pattern: 'spawnSync($COMMAND, $ARGS, { ..., shell: true, ... })'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawnSync, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawnSync, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $COMMAND
+
+      # With an argument array, shell execution also makes those values shell input.
+      - patterns:
+          - pattern: '$CP.execFile($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$CP.execFileSync($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$CP.spawn($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$CP.spawnSync($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const $CP = require("$MODULE");
+                    ...
+                - pattern: |
+                    import * as $CP from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFile: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFile as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFileSync: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFileSync as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawn: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawn as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: '$RUN($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawnSync: $RUN, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawnSync as $RUN, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: 'execFile($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFile, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFile, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: 'execFileSync($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., execFileSync, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., execFileSync, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: 'spawn($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawn, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawn, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS
+      - patterns:
+          - pattern: 'spawnSync($COMMAND, $ARGS, { ..., shell: true, ... }, ...)'
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., spawnSync, ... } = require("$MODULE");
+                    ...
+                - pattern: |
+                    import { ..., spawnSync, ... } from "$MODULE";
+                    ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: "^(child_process|node:child_process)$"
+          - focus-metavariable: $ARGS

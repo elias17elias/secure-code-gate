@@ -1,0 +1,246 @@
+rules:
+  - id: javascript.security.sql-injection
+    languages:
+      - javascript
+      - typescript
+    mode: taint
+    severity: ERROR
+    message: >-
+      Untrusted HTTP request data reaches a SQL query argument without safe
+      parameterization. Use a parameterized query instead of constructing SQL
+      with user input.
+    metadata:
+      category: security
+      cwe:
+        - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      confidence: HIGH
+      technology:
+        - javascript
+        - typescript
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: "^req$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => $EXPR
+                - pattern: |
+                    async (req, res, ...) => $EXPR
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST.query
+              - pattern: $REQUEST.params
+              - pattern: $REQUEST.body
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: "^request$"
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => $EXPR
+                - pattern: |
+                    async (request, response, ...) => $EXPR
+      - patterns:
+          - pattern: $VALUE
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., query: $VALUE, ... } = req;
+                      ...
+                - pattern: |
+                    const { ..., params: $VALUE, ... } = req;
+                      ...
+                - pattern: |
+                    const { ..., body: $VALUE, ... } = req;
+                      ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (req, res, ...) => {
+                      ...
+                    }
+      - patterns:
+          - pattern: $VALUE
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    const { ..., query: $VALUE, ... } = request;
+                      ...
+                - pattern: |
+                    const { ..., params: $VALUE, ... } = request;
+                      ...
+                - pattern: |
+                    const { ..., body: $VALUE, ... } = request;
+                      ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (request, response, ...) => {
+                      ...
+                    }
+      - patterns:
+          - pattern-either:
+              - pattern: $ALIAS.query
+              - pattern: $ALIAS.params
+              - pattern: $ALIAS.body
+          - pattern-inside: |
+              const $ALIAS = req;
+              ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (req, res, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(req, res, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (req, res, ...) => {
+                      ...
+                    }
+      - patterns:
+          - pattern-either:
+              - pattern: $ALIAS.query
+              - pattern: $ALIAS.params
+              - pattern: $ALIAS.body
+          - pattern-inside: |
+              const $ALIAS = request;
+              ...
+          - pattern-inside:
+              pattern-either:
+                - pattern: |
+                    function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    (request, response, ...) => {
+                      ...
+                    }
+                - pattern: |
+                    async function $FUNC(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async function(request, response, ...) {
+                      ...
+                    }
+                - pattern: |
+                    async (request, response, ...) => {
+                      ...
+                    }
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.query($SQL, ...)
+          - focus-metavariable: $SQL
