@@ -291,6 +291,400 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  sast:
+    name: Static application security testing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      scan_status: ${{ steps.status.outputs.scan_status }}
+      findings_count: ${{ steps.status.outputs.findings_count }}
+    env:
+      SEMGREP_VERSION: "1.188.0"
+    steps:
+      - name: Check out consumer source
+        id: consumer
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .gate-consumer
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve provider workflow identity
+        id: provider_identity
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the provider workflow repository and commit; refusing to continue."
+            exit 1
+          fi
+
+      - name: Check out provider repository at the workflow commit
+        id: provider
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .gate-provider
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate trusted Semgrep rules
+        id: rules
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          rules_dir="$provider/rules"
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            die "Invalid provider workflow identity."
+          fi
+
+          if [[ ! -d "$provider" || -L "$provider" ]]; then
+            die "The provider checkout is missing or invalid."
+          fi
+
+          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
+            || die "Could not verify the provider repository identity."
+          expected_remote="https://github.com/${PROVIDER_REPO}"
+          if [[ "$remote_url" != "$expected_remote" ]] \
+             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
+            die "The provider checkout does not match the reusable workflow repository."
+          fi
+
+          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
+            || die "Could not verify the provider checkout commit."
+          if [[ "$head" != "$PROVIDER_SHA" ]]; then
+            die "The provider checkout is not at the expected workflow commit."
+          fi
+
+          if [[ ! -d "$rules_dir" || -L "$rules_dir" ]]; then
+            die "The provider Semgrep rules directory is missing or invalid."
+          fi
+          if find "$rules_dir" -type l -print -quit | grep -q .; then
+            die "The provider Semgrep rules directory contains a symbolic link."
+          fi
+
+          if ! tree_entries=$(git -C "$provider" ls-tree -r "$PROVIDER_SHA" -- rules/ 2>/dev/null); then
+            die "Could not read the Semgrep rules from the provider commit."
+          fi
+
+          committed_rule_count=0
+          while IFS= read -r entry; do
+            [[ -n "$entry" ]] || continue
+            metadata="${entry%%$'\t'*}"
+            rule_path="${entry#*$'\t'}"
+            if [[ "$rule_path" != *.yml && "$rule_path" != *.yaml ]]; then
+              continue
+            fi
+
+            read -r mode object_type object_id <<< "$metadata"
+            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
+               || [[ "$object_type" != "blob" ]]; then
+              die "A provider Semgrep rule is not a regular file in the expected commit."
+            fi
+            if [[ ! -f "$provider/$rule_path" || -L "$provider/$rule_path" ]]; then
+              die "A committed Semgrep rule is missing or is not a regular file."
+            fi
+            if [[ ! -s "$provider/$rule_path" ]]; then
+              die "A committed Semgrep rule is empty."
+            fi
+            if ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$rule_path"; then
+              die "A checked-out Semgrep rule differs from the expected provider commit."
+            fi
+            committed_rule_count=$((committed_rule_count + 1))
+          done <<< "$tree_entries"
+
+          if [[ "$committed_rule_count" -eq 0 ]]; then
+            die "The provider commit contains no YAML Semgrep rules."
+          fi
+
+          actual_rule_count=$(find "$rules_dir" -type f \
+            \( -name '*.yml' -o -name '*.yaml' \) -print | wc -l)
+          if [[ "$actual_rule_count" -ne "$committed_rule_count" ]]; then
+            die "The checked-out Semgrep rule files do not match the provider commit."
+          fi
+
+      - name: Prepare SAST artifact directory
+        id: prepare
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/sast-scan"
+          mkdir -p "$out_dir"
+          rm -f -- "$out_dir/findings.json" "$out_dir/status.json" \
+            "$out_dir/status.json.tmp"
+
+      - name: Install Semgrep
+        id: install
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+
+          install_log="$RUNNER_TEMP/semgrep-install.log"
+          pipx_home="$RUNNER_TEMP/pipx-home"
+          pipx_bin="$RUNNER_TEMP/pipx-bin"
+          install_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "started=$install_started" >> "$GITHUB_OUTPUT"
+          install_succeeded=1
+
+          if ! rm -rf -- "$pipx_home" "$pipx_bin" \
+            || ! rm -f -- "$install_log"; then
+            install_succeeded=0
+          fi
+
+          if ! command -v pipx >/dev/null 2>&1; then
+            if [[ "$install_succeeded" -eq 1 ]] \
+               && { ! sudo apt-get update -qq > "$install_log" 2>&1 \
+               || ! sudo apt-get install --no-install-recommends -y -qq pipx \
+                 >> "$install_log" 2>&1; }; then
+              install_succeeded=0
+            fi
+          fi
+
+          if [[ "$install_succeeded" -eq 1 ]]; then
+            if ! mkdir -p "$pipx_home" "$pipx_bin"; then
+              install_succeeded=0
+            else
+              export PIPX_HOME="$pipx_home"
+              export PIPX_BIN_DIR="$pipx_bin"
+              if ! pipx install --force --python "$(command -v python3)" \
+                "semgrep==${SEMGREP_VERSION}" > "$install_log" 2>&1; then
+                install_succeeded=0
+              fi
+            fi
+          fi
+
+          if [[ "$install_succeeded" -eq 1 ]]; then
+            echo "$pipx_bin" >> "$GITHUB_PATH"
+            installed_version=$("$pipx_bin/semgrep" --version 2>/dev/null) \
+              || install_succeeded=0
+            if [[ "$install_succeeded" -eq 1 \
+               && "$installed_version" != "$SEMGREP_VERSION" ]]; then
+              install_succeeded=0
+            fi
+          fi
+
+          install_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "finished=$install_finished" >> "$GITHUB_OUTPUT"
+          if [[ "$install_succeeded" -ne 1 ]]; then
+            echo "::error::Semgrep installation or version verification failed; diagnostics were withheld."
+            exit 1
+          fi
+          echo "version=$installed_version" >> "$GITHUB_OUTPUT"
+
+      - name: Scan consumer source with Semgrep
+        id: scan
+        if: always() && steps.prepare.outcome == 'success' && steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          SEMGREP_BINARY: ${{ runner.temp }}/pipx-bin/semgrep
+          RAW_REPORT: ${{ runner.temp }}/semgrep-raw/report.json
+          SCAN_LOG: ${{ runner.temp }}/semgrep-scan.log
+          RULES_DIR: ${{ github.workspace }}/.gate-provider/rules
+          CONSUMER_DIR: ${{ github.workspace }}/.gate-consumer
+        run: |
+          set -uo pipefail
+
+          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
+          echo "exit_code=null" >> "$GITHUB_OUTPUT"
+
+          raw_dir=$(dirname "$RAW_REPORT")
+          if ! rm -rf -- "$raw_dir" || ! mkdir -p "$raw_dir"; then
+            echo "::error::Could not create the temporary Semgrep report directory."
+            exit 1
+          fi
+
+          if (cd "$CONSUMER_DIR" && "$SEMGREP_BINARY" scan \
+            --config "$RULES_DIR/" \
+            --json \
+            --output "$RAW_REPORT" \
+            --metrics=off \
+            .) > "$SCAN_LOG" 2>&1; then
+            scanner_exit_code=0
+          else
+            scanner_exit_code=$?
+          fi
+          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
+
+          if [[ "$scanner_exit_code" -ne 0 ]]; then
+            echo "::error::Semgrep failed with exit code ${scanner_exit_code}; diagnostics were withheld."
+            exit 1
+          fi
+          if [[ ! -s "$RAW_REPORT" ]]; then
+            echo "::error::Semgrep completed without producing a JSON report."
+            exit 1
+          fi
+
+      - name: Normalize Semgrep report
+        id: normalize
+        if: always() && steps.scan.outcome == 'success'
+        continue-on-error: true
+        env:
+          RAW_REPORT: ${{ runner.temp }}/semgrep-raw/report.json
+          FINDINGS_OUTPUT: ${{ runner.temp }}/sast-scan/findings.json
+          PROCESSOR: ${{ github.workspace }}/.gate-provider/cli/src/semgrep/process-report-file.js
+          PROCESSOR_LOG: ${{ runner.temp }}/semgrep-process.log
+        run: |
+          set -uo pipefail
+
+          if [[ ! -f "$PROCESSOR" || -L "$PROCESSOR" ]]; then
+            echo "::error::The trusted Semgrep report processor is missing or invalid."
+            exit 1
+          fi
+          if ! node "$PROCESSOR" "$RAW_REPORT" "$FINDINGS_OUTPUT" \
+            > "$PROCESSOR_LOG" 2>&1; then
+            rm -f -- "$FINDINGS_OUTPUT"
+            echo "::error::The Semgrep report failed validation or processing."
+            exit 1
+          fi
+          if ! jq -e 'type == "array"' "$FINDINGS_OUTPUT" >/dev/null 2>&1; then
+            rm -f -- "$FINDINGS_OUTPUT"
+            echo "::error::The Semgrep processor did not produce a findings array."
+            exit 1
+          fi
+
+      - name: Write SAST status
+        id: status
+        if: always()
+        env:
+          INSTALLED_VERSION: ${{ steps.install.outputs.version }}
+          INSTALL_STARTED: ${{ steps.install.outputs.started }}
+          INSTALL_FINISHED: ${{ steps.install.outputs.finished }}
+          SCAN_STARTED: ${{ steps.scan.outputs.started }}
+          SCANNER_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CONSUMER_OUTCOME: ${{ steps.consumer.outcome }}
+          PROVIDER_IDENTITY_OUTCOME: ${{ steps.provider_identity.outcome }}
+          PROVIDER_OUTCOME: ${{ steps.provider.outcome }}
+          RULES_OUTCOME: ${{ steps.rules.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          NORMALIZE_OUTCOME: ${{ steps.normalize.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+
+          out_dir="$RUNNER_TEMP/sast-scan"
+          if ! mkdir -p "$out_dir"; then
+            echo "::error::Could not create the SAST artifact directory."
+            exit 1
+          fi
+
+          version="$SEMGREP_VERSION"
+          if [[ -n "$INSTALLED_VERSION" ]]; then
+            version="$INSTALLED_VERSION"
+          fi
+          code=null
+          if [[ "$SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
+            code="$SCANNER_EXIT_CODE"
+          fi
+          status=error
+          findings=0
+          cleanup_failed=0
+
+          if [[ "$PREPARE_OUTCOME" == "success" ]] \
+             && [[ "$CONSUMER_OUTCOME" == "success" ]] \
+             && [[ "$PROVIDER_IDENTITY_OUTCOME" == "success" ]] \
+             && [[ "$PROVIDER_OUTCOME" == "success" ]] \
+             && [[ "$RULES_OUTCOME" == "success" ]] \
+             && [[ "$INSTALL_OUTCOME" == "success" ]] \
+             && [[ "$SCAN_OUTCOME" == "success" ]] \
+             && [[ "$NORMALIZE_OUTCOME" == "success" ]] \
+             && [[ "$code" == "0" ]]; then
+            if count=$(jq -er 'if type == "array" then length else error("not an array") end' \
+              "$out_dir/findings.json" 2>/dev/null) \
+               && [[ "$count" =~ ^[0-9]+$ ]]; then
+              findings="$count"
+              if [[ "$findings" -gt 0 ]]; then status=findings; else status=clean; fi
+            fi
+          fi
+
+          rm -rf -- "$RUNNER_TEMP/semgrep-raw" \
+            "$RUNNER_TEMP/pipx-home" "$RUNNER_TEMP/pipx-bin" \
+            || cleanup_failed=1
+          rm -f -- "$RUNNER_TEMP/semgrep-install.log" \
+            "$RUNNER_TEMP/semgrep-scan.log" "$RUNNER_TEMP/semgrep-process.log" \
+            || cleanup_failed=1
+          if [[ "$cleanup_failed" -ne 0 ]]; then
+            status=error
+          fi
+
+          if [[ "$status" == "error" ]]; then
+            findings=0
+            rm -f -- "$out_dir/findings.json"
+          fi
+
+          if ! jq -n \
+            --arg scanner "semgrep" \
+            --arg version "$version" \
+            --arg status "$status" \
+            --argjson findings "$findings" \
+            --argjson exit_code "$code" \
+            --arg output_path "findings.json" \
+            --arg install_started "$INSTALL_STARTED" \
+            --arg install_finished "$INSTALL_FINISHED" \
+            --arg scan_started "$SCAN_STARTED" \
+            --arg scan_finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg event "$EVENT_NAME" \
+            --arg commit "$COMMIT_SHA" \
+            '{scanner:$scanner, version:$version, status:$status, findings:$findings,
+              exit_code:$exit_code, output_path:$output_path,
+              install_started:$install_started, install_finished:$install_finished,
+              scan_started:$scan_started, scan_finished:$scan_finished,
+              event:$event, commit:$commit}' \
+            > "$out_dir/status.json.tmp"; then
+            rm -f -- "$out_dir/status.json.tmp"
+            echo "::error::Could not generate the SAST status record."
+            exit 1
+          fi
+          if ! mv -f -- "$out_dir/status.json.tmp" "$out_dir/status.json"; then
+            rm -f -- "$out_dir/status.json.tmp"
+            echo "::error::Could not save the SAST status record."
+            exit 1
+          fi
+
+          count="$findings"
+          {
+            echo "scan_status=$status"
+            echo "findings_count=$count"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$status" == "error" ]]; then
+            echo "::error::Semgrep scan did not complete successfully."
+            exit 1
+          fi
+          echo "Semgrep finished: status=${status}, findings=${findings}. Details are in the sanitized artifact only."
+
+      - name: Upload scan results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sast-scan
+          path: |
+            ${{ runner.temp }}/sast-scan/findings.json
+            ${{ runner.temp }}/sast-scan/status.json
+          if-no-files-found: warn
+          retention-days: 7
+
   gate:
     name: Secure Code Gate
     runs-on: ubuntu-latest
