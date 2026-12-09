@@ -422,6 +422,28 @@ jobs:
             die "The checked-out Semgrep rule files do not match the provider commit."
           fi
 
+          if ! actual_rule_ids=$(find "$rules_dir" -type f \
+            \( -name '*.yml' -o -name '*.yaml' \) \
+            -exec grep -hE '^[[:space:]]*-[[:space:]]+id:[[:space:]]*' {} + \
+            | sed -E \
+              's/^[[:space:]]*-[[:space:]]+id:[[:space:]]*//; s/[[:space:]]*$//' \
+            | sort); then
+            die "Could not read the provider Semgrep rule IDs."
+          fi
+          expected_rule_ids=$(printf '%s\n' \
+            javascript.express.ssrf \
+            javascript.jwt.hardcoded-secret \
+            javascript.password.weak-hashing \
+            javascript.security.command-injection \
+            javascript.security.insecure-cookie-flags \
+            javascript.security.insecure-cors \
+            javascript.security.insecure-random-token \
+            javascript.security.sql-injection \
+            | sort)
+          if [[ "$actual_rule_ids" != "$expected_rule_ids" ]]; then
+            die "The provider rule set does not contain exactly the eight expected Semgrep rule IDs."
+          fi
+
       - name: Prepare SAST artifact directory
         id: prepare
         run: |
@@ -506,14 +528,39 @@ jobs:
           echo "started=$scan_started" >> "$GITHUB_OUTPUT"
           echo "exit_code=null" >> "$GITHUB_OUTPUT"
 
+          if ! "$SEMGREP_BINARY" scan --validate \
+            --config "$RULES_DIR/" --strict --metrics=off \
+            > "$SCAN_LOG" 2>&1; then
+            echo "::error::Trusted Semgrep rule validation failed; diagnostics were withheld."
+            exit 1
+          fi
+
           raw_dir=$(dirname "$RAW_REPORT")
           if ! rm -rf -- "$raw_dir" || ! mkdir -p "$raw_dir"; then
             echo "::error::Could not create the temporary Semgrep report directory."
             exit 1
           fi
 
+          # Only provider-owned dependency and generated-output exclusions are used.
+          if ! ignore_file=$(mktemp "$CONSUMER_DIR/.gate-semgrepignore.XXXXXX"); then
+            echo "::error::Could not create the trusted Semgrep ignore policy."
+            exit 1
+          fi
+          ignore_filename=${ignore_file##*/}
+          if ! printf '%s\n' \
+            'node_modules/' 'vendor/' '.venv/' \
+            'build/' 'dist/' 'coverage/' 'target/' > "$ignore_file"; then
+            rm -f -- "$ignore_file"
+            echo "::error::Could not write the trusted Semgrep ignore policy."
+            exit 1
+          fi
+
           if (cd "$CONSUMER_DIR" && "$SEMGREP_BINARY" scan \
             --config "$RULES_DIR/" \
+            --x-semgrepignore-filename "$ignore_filename" \
+            --no-git-ignore \
+            --disable-nosem \
+            --strict \
             --json \
             --output "$RAW_REPORT" \
             --metrics=off \
@@ -522,7 +569,14 @@ jobs:
           else
             scanner_exit_code=$?
           fi
+          scanner_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "finished=$scanner_finished" >> "$GITHUB_OUTPUT"
           echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
+
+          if ! rm -f -- "$ignore_file"; then
+            echo "::error::Could not remove the temporary Semgrep ignore policy."
+            exit 1
+          fi
 
           if [[ "$scanner_exit_code" -ne 0 ]]; then
             echo "::error::Semgrep failed with exit code ${scanner_exit_code}; diagnostics were withheld."
@@ -569,6 +623,7 @@ jobs:
           INSTALL_STARTED: ${{ steps.install.outputs.started }}
           INSTALL_FINISHED: ${{ steps.install.outputs.finished }}
           SCAN_STARTED: ${{ steps.scan.outputs.started }}
+          SCAN_FINISHED: ${{ steps.scan.outputs.finished }}
           SCANNER_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           CONSUMER_OUTCOME: ${{ steps.consumer.outcome }}
@@ -608,6 +663,7 @@ jobs:
              && [[ "$RULES_OUTCOME" == "success" ]] \
              && [[ "$INSTALL_OUTCOME" == "success" ]] \
              && [[ "$SCAN_OUTCOME" == "success" ]] \
+             && [[ -n "$SCAN_FINISHED" ]] \
              && [[ "$NORMALIZE_OUTCOME" == "success" ]] \
              && [[ "$code" == "0" ]]; then
             if count=$(jq -er 'if type == "array" then length else error("not an array") end' \
@@ -643,13 +699,14 @@ jobs:
             --arg install_started "$INSTALL_STARTED" \
             --arg install_finished "$INSTALL_FINISHED" \
             --arg scan_started "$SCAN_STARTED" \
-            --arg scan_finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg scan_finished "$SCAN_FINISHED" \
             --arg event "$EVENT_NAME" \
             --arg commit "$COMMIT_SHA" \
             '{scanner:$scanner, version:$version, status:$status, findings:$findings,
               exit_code:$exit_code, output_path:$output_path,
               install_started:$install_started, install_finished:$install_finished,
-              scan_started:$scan_started, scan_finished:$scan_finished,
+              scan_started:$scan_started,
+              scan_finished:(if $scan_finished == "" then null else $scan_finished end),
               event:$event, commit:$commit}' \
             > "$out_dir/status.json.tmp"; then
             rm -f -- "$out_dir/status.json.tmp"
