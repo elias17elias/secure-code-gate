@@ -1,0 +1,77 @@
+{
+  "results": [
+    {
+      "source": {
+        "path": "/workspace/project/go.mod",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "github.com/gogo/protobuf",
+            "version": "1.3.1",
+            "ecosystem": "Go",
+            "purl": "pkg:golang/github.com/gogo/protobuf@1.3.1"
+          },
+          "vulnerabilities": [
+            {
+              "id": "GHSA-c3h9-896r-86jm",
+              "aliases": [
+                "BIT-consul-2021-3121",
+                "BIT-protobuf-2021-3121",
+                "CVE-2021-3121",
+                "GO-2021-0053"
+              ],
+              "summary": "Improper input validation in gogo/protobuf",
+              "details": "An issue was discovered in GoGo Protobuf before 1.3.2. plugin/unmarshal/unmarshal.go lacks certain index validation, aka the \"skippy peanut butter\" issue.",
+              "database_specific": {
+                "severity": "HIGH",
+                "cwe_ids": ["CWE-129", "CWE-20"]
+              },
+              "affected": [
+                {
+                  "package": {
+                    "name": "github.com/gogo/protobuf",
+                    "ecosystem": "Go",
+                    "purl": "pkg:golang/github.com/gogo/protobuf"
+                  },
+                  "ranges": [
+                    {
+                      "type": "SEMVER",
+                      "events": [
+                        { "introduced": "0" },
+                        { "fixed": "1.3.2" }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "references": [
+                {
+                  "type": "ADVISORY",
+                  "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-3121"
+                },
+                {
+                  "type": "WEB",
+                  "url": "https://github.com/gogo/protobuf/compare/v1.3.1...v1.3.2"
+                }
+              ]
+            }
+          ],
+          "groups": [
+            {
+              "ids": ["GHSA-c3h9-896r-86jm", "GO-2021-0053"],
+              "aliases": [
+                "BIT-consul-2021-3121",
+                "BIT-protobuf-2021-3121",
+                "CVE-2021-3121",
+                "GO-2021-0053"
+              ],
+              "max_severity": "8.6"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

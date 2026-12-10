@@ -4,12 +4,16 @@ import { GitleaksReportValidationError } from "./gitleaks/process-report.js";
 import { GitleaksScanError, runGitleaksScan } from "./gitleaks/scan.js";
 import { SemgrepReportValidationError } from "./semgrep/process-report.js";
 import { SemgrepScanError, runSemgrepScan } from "./semgrep/scan.js";
+import { OSVReportValidationError } from "./osv/process-report.js";
+import { OSVScanError, runOSVScan } from "./osv/scan.js";
 
 export function createProgram({
   scanDependencies,
   semgrepScanDependencies,
+  osvScanDependencies,
   gitleaksScan = runGitleaksScan,
   semgrepScan = runSemgrepScan,
+  osvScan = runOSVScan,
   stdout = process.stdout,
   stderr = process.stderr,
   setExitCode = (code) => {
@@ -29,13 +33,16 @@ export function createProgram({
 
   program
     .command("scan")
-    .description("Scan a directory for security issues with Gitleaks and Semgrep")
+    .description(
+      "Scan a directory for security issues with Gitleaks, Semgrep, and OSV-Scanner",
+    )
     .option("--source <path>", "Directory to scan (defaults to the current directory)")
     .action(async ({ source }) => {
       try {
         const scanResults = await Promise.allSettled([
           Promise.resolve().then(() => gitleaksScan(source, scanDependencies)),
           Promise.resolve().then(() => semgrepScan(source, semgrepScanDependencies)),
+          Promise.resolve().then(() => osvScan(source, osvScanDependencies)),
         ]);
         const failedScan = scanResults.find(
           (result) => result.status === "rejected",
@@ -44,10 +51,15 @@ export function createProgram({
           throw failedScan.reason;
         }
 
-        const [gitleaksResult, semgrepResult] = scanResults;
+        const [gitleaksResult, semgrepResult, osvResult] = scanResults;
         const gitleaksFindings = gitleaksResult.value;
         const semgrepFindings = semgrepResult.value;
-        const allFindings = [...gitleaksFindings, ...semgrepFindings];
+        const osvFindings = osvResult.value;
+        const allFindings = [
+          ...gitleaksFindings,
+          ...semgrepFindings,
+          ...osvFindings,
+        ];
         stdout.write(`${JSON.stringify(allFindings, null, 2)}\n`);
         setExitCode(allFindings.length === 0 ? 0 : 2);
       } catch (error) {
@@ -56,6 +68,8 @@ export function createProgram({
           GitleaksReportValidationError,
           SemgrepScanError,
           SemgrepReportValidationError,
+          OSVScanError,
+          OSVReportValidationError,
         ];
         const message = scannerErrors.some(
           (ErrorType) => error instanceof ErrorType,

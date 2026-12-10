@@ -87,7 +87,7 @@ test("scan --help describes the scan command and source option", async () => {
   );
   assert.match(output, /Usage: secure-code-gate scan/);
   assert.match(output, /--source <path>/);
-  assert.match(output, /security issues with Gitleaks and Semgrep/);
+  assert.match(output, /security issues with Gitleaks, Semgrep, and OSV-Scanner/);
 });
 
 test("uses directory scanning with the current working directory by default", async () => {
@@ -296,6 +296,7 @@ test("the CLI prints normalized JSON and sets the findings exit code", async () 
   const program = createProgram({
     scanDependencies: dependencies,
     semgrepScan: async () => [],
+    osvScan: async () => [],
     stdout: { write: (text) => (output += text) },
     stderr: { write: () => {} },
     setExitCode: (code) => {

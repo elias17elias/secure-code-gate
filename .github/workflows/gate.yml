@@ -742,6 +742,464 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  osv:
+    name: OSV-Scanner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      scan_status: ${{ steps.status.outputs.scan_status }}
+      findings_count: ${{ steps.status.outputs.findings_count }}
+    env:
+      OSV_SCANNER_VERSION: "2.7.1"
+    steps:
+      - name: Check out consumer source
+        id: consumer
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .gate-consumer
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate provider workflow identity
+        id: provider_identity
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the provider workflow repository and commit; refusing to continue."
+            exit 1
+          fi
+
+          echo "repository=$PROVIDER_REPO" >> "$GITHUB_OUTPUT"
+          echo "sha=$PROVIDER_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check out trusted provider
+        id: provider
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ steps.provider_identity.outputs.repository }}
+          ref: ${{ steps.provider_identity.outputs.sha }}
+          path: .gate-provider
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted provider checkout and processor
+        id: verify_provider
+        env:
+          PROVIDER_REPO: ${{ steps.provider_identity.outputs.repository }}
+          PROVIDER_SHA: ${{ steps.provider_identity.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          processor="cli/src/osv/process-report-file.js"
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [[ ! -d "$provider" || -L "$provider" ]]; then
+            die "The trusted provider checkout is missing or invalid."
+          fi
+
+          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
+            || die "Could not verify the provider repository identity."
+          expected_remote="https://github.com/${PROVIDER_REPO}"
+          if [[ "$remote_url" != "$expected_remote" ]] \
+             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
+            die "The provider checkout does not match the reusable workflow repository."
+          fi
+
+          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
+            || die "Could not verify the provider checkout commit."
+          if [[ "$head" != "$PROVIDER_SHA" ]]; then
+            die "The provider checkout is not at the expected workflow commit."
+          fi
+
+          if ! entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$processor" 2>/dev/null); then
+            die "Could not verify the report processor in the provider commit."
+          fi
+          metadata="${entry%%$'\t'*}"
+          read -r mode object_type _ <<< "$metadata"
+          if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
+             || [[ "$object_type" != "blob" ]]; then
+            die "The provider report processor is missing or is not a regular file."
+          fi
+          if [[ ! -f "$provider/$processor" || -L "$provider/$processor" ]] \
+             || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$processor"; then
+            die "The checked-out report processor differs from the trusted provider commit."
+          fi
+
+      - name: Install OSV-Scanner v2.7.1 with official checksum verification
+        id: install
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+
+          install_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "started=$install_started" >> "$GITHUB_OUTPUT"
+          install_dir="$RUNNER_TEMP/osv-scanner"
+          install_log="$RUNNER_TEMP/osv-install.log"
+          binary="$install_dir/osv-scanner"
+          checksums="$install_dir/osv-scanner_SHA256SUMS"
+          install_succeeded=1
+
+          if ! rm -rf -- "$install_dir" || ! mkdir -p "$install_dir"; then
+            install_succeeded=0
+          fi
+          if [[ "$install_succeeded" -eq 1 ]] \
+             && ! curl --fail --silent --show-error --location --retry 3 \
+               "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" \
+               --output "$binary" > "$install_log" 2>&1; then
+            install_succeeded=0
+          fi
+          if [[ "$install_succeeded" -eq 1 ]] \
+             && ! curl --fail --silent --show-error --location --retry 3 \
+               "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_SHA256SUMS" \
+               --output "$checksums" >> "$install_log" 2>&1; then
+            install_succeeded=0
+          fi
+
+          checksum=""
+          if [[ "$install_succeeded" -eq 1 ]]; then
+            if ! checksum=$(awk \
+              '$2 == "osv-scanner_linux_amd64" { count++; value=$1 }
+               END { if (count != 1) exit 1; print value }' \
+              "$checksums"); then
+              install_succeeded=0
+            elif [[ ! "$checksum" =~ ^[0-9a-f]{64}$ ]]; then
+              install_succeeded=0
+            elif ! printf '%s  %s\n' "$checksum" "$binary" \
+              | sha256sum --check --status; then
+              install_succeeded=0
+            fi
+          fi
+
+          installed_version=""
+          if [[ "$install_succeeded" -eq 1 ]] && ! chmod 0755 "$binary"; then
+            install_succeeded=0
+          fi
+          if [[ "$install_succeeded" -eq 1 ]]; then
+            if ! installed_version=$("$binary" --version 2>/dev/null) \
+               || ! grep -Fxq \
+                 "osv-scanner version: ${OSV_SCANNER_VERSION}" \
+                 <<< "$installed_version"; then
+              install_succeeded=0
+            fi
+          fi
+
+          install_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "finished=$install_finished" >> "$GITHUB_OUTPUT"
+          if [[ "$install_succeeded" -ne 1 ]]; then
+            echo "::error::OSV-Scanner installation, checksum verification, or version verification failed; diagnostics were withheld."
+            exit 1
+          fi
+
+          echo "$install_dir" >> "$GITHUB_PATH"
+          echo "version=$OSV_SCANNER_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare OSV scan and artifact directories
+        id: prepare
+        run: |
+          set -euo pipefail
+
+          consumer_dir="$GITHUB_WORKSPACE/.gate-consumer"
+          raw_dir="$RUNNER_TEMP/osv-raw"
+          out_dir="$RUNNER_TEMP/osv-scan"
+          if [[ ! -d "$consumer_dir" || -L "$consumer_dir" ]]; then
+            echo "::error::The consumer checkout is missing or invalid."
+            exit 1
+          fi
+          mkdir -p "$raw_dir" "$out_dir"
+          rm -f -- "$raw_dir/report.json" "$raw_dir/osv-scanner.log" \
+            "$out_dir/findings.json" "$out_dir/status.json" \
+            "$out_dir/status.json.tmp"
+
+          consumer_real=$(realpath -e "$consumer_dir")
+          for directory in "$raw_dir" "$out_dir"; do
+            directory_real=$(realpath -e "$directory")
+            if [[ "$directory_real" == "$consumer_real" ]] \
+               || [[ "$directory_real" == "$consumer_real/"* ]]; then
+              echo "::error::OSV reports and artifacts must be outside the consumer source."
+              exit 1
+            fi
+          done
+
+      - name: Run recursive OSV-Scanner source scan
+        id: scan
+        if: always() && steps.consumer.outcome == 'success' && steps.provider_identity.outcome == 'success' && steps.provider.outcome == 'success' && steps.verify_provider.outcome == 'success' && steps.install.outcome == 'success' && steps.prepare.outcome == 'success'
+        continue-on-error: true
+        env:
+          OSV_BINARY: ${{ runner.temp }}/osv-scanner/osv-scanner
+          CONSUMER_DIR: ${{ github.workspace }}/.gate-consumer
+          RAW_REPORT: ${{ runner.temp }}/osv-raw/report.json
+          SCAN_LOG: ${{ runner.temp }}/osv-raw/osv-scanner.log
+        run: |
+          set -uo pipefail
+
+          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
+          echo "exit_code=null" >> "$GITHUB_OUTPUT"
+
+          if [[ ! -x "$OSV_BINARY" || ! -d "$CONSUMER_DIR" || -L "$CONSUMER_DIR" ]]; then
+            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+            echo "::error::OSV-Scanner or the consumer source directory is unavailable."
+            exit 1
+          fi
+
+          if (cd "$CONSUMER_DIR" && "$OSV_BINARY" scan source \
+            -r --format json --verbosity error \
+            --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
+            scanner_exit_code=0
+          else
+            scanner_exit_code=$?
+          fi
+
+          scan_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "finished=$scan_finished" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
+
+          case "$scanner_exit_code" in
+            0|1) ;;
+            *)
+              echo "::error::OSV-Scanner failed with exit code ${scanner_exit_code}; diagnostics were withheld."
+              exit 1
+              ;;
+          esac
+
+      - name: Normalize OSV report with trusted provider adapter
+        id: normalize
+        if: always() && steps.scan.outcome == 'success'
+        continue-on-error: true
+        env:
+          PROCESSOR: ${{ github.workspace }}/.gate-provider/cli/src/osv/process-report-file.js
+          CONSUMER_DIR: ${{ github.workspace }}/.gate-consumer
+          RAW_REPORT: ${{ runner.temp }}/osv-raw/report.json
+          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-scan/findings.json
+          PROCESSOR_LOG: ${{ runner.temp }}/osv-raw/osv-process.log
+        run: |
+          set -uo pipefail
+
+          if [[ ! -f "$PROCESSOR" || -L "$PROCESSOR" ]]; then
+            echo "::error::The trusted OSV report processor is missing or invalid."
+            exit 1
+          fi
+          if [[ ! -s "$RAW_REPORT" ]]; then
+            echo "::error::OSV-Scanner completed without producing a JSON report."
+            exit 1
+          fi
+
+          if ! (cd "$CONSUMER_DIR" && node "$PROCESSOR" \
+            "$RAW_REPORT" "$FINDINGS_OUTPUT") > "$PROCESSOR_LOG" 2>&1; then
+            rm -f -- "$FINDINGS_OUTPUT"
+            echo "::error::The OSV report failed validation or processing."
+            exit 1
+          fi
+          if ! jq -e 'type == "array"' "$FINDINGS_OUTPUT" >/dev/null 2>&1; then
+            rm -f -- "$FINDINGS_OUTPUT"
+            echo "::error::The OSV processor did not produce a findings array."
+            exit 1
+          fi
+
+      - name: Validate OSV exit code and normalized findings
+        id: validate
+        if: always() && steps.normalize.outcome == 'success'
+        continue-on-error: true
+        env:
+          SCANNER_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-scan/findings.json
+        run: |
+          set -uo pipefail
+
+          if [[ ! "$SCANNER_EXIT_CODE" =~ ^[01]$ ]]; then
+            echo "::error::OSV-Scanner returned an unexpected exit code."
+            exit 1
+          fi
+          if ! count=$(jq -er \
+            'if type == "array" then length else error("not an array") end' \
+            "$FINDINGS_OUTPUT" 2>/dev/null) \
+             || [[ ! "$count" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not count normalized OSV findings."
+            exit 1
+          fi
+
+          if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
+             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]]; then
+            echo "::error::OSV-Scanner exit code ${SCANNER_EXIT_CODE} does not match ${count} normalized vulnerability findings."
+            exit 1
+          fi
+          echo "findings_count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Generate OSV status.json
+        id: status
+        if: always()
+        env:
+          INSTALL_STARTED: ${{ steps.install.outputs.started }}
+          INSTALL_FINISHED: ${{ steps.install.outputs.finished }}
+          SCAN_STARTED: ${{ steps.scan.outputs.started }}
+          SCAN_FINISHED: ${{ steps.scan.outputs.finished }}
+          SCANNER_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          CONSUMER_OUTCOME: ${{ steps.consumer.outcome }}
+          PROVIDER_IDENTITY_OUTCOME: ${{ steps.provider_identity.outcome }}
+          PROVIDER_OUTCOME: ${{ steps.provider.outcome }}
+          PROVIDER_VERIFY_OUTCOME: ${{ steps.verify_provider.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          NORMALIZE_OUTCOME: ${{ steps.normalize.outcome }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          CONSUMER_REPOSITORY: ${{ github.repository }}
+          CONSUMER_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+
+          out_dir="$RUNNER_TEMP/osv-scan"
+          if ! mkdir -p "$out_dir"; then
+            echo "::error::Could not create the OSV artifact directory."
+            exit 1
+          fi
+          if ! rm -f -- "$out_dir/status.json" "$out_dir/status.json.tmp"; then
+            echo "::error::Could not clear stale OSV status records."
+            exit 1
+          fi
+
+          code=null
+          if [[ "$SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
+            code="$SCANNER_EXIT_CODE"
+          fi
+          status=error
+          error_type=workflow_error
+          findings=0
+
+          if [[ "$CONSUMER_OUTCOME" == "success" ]] \
+             && [[ "$PROVIDER_IDENTITY_OUTCOME" == "success" ]] \
+             && [[ "$PROVIDER_OUTCOME" == "success" ]] \
+             && [[ "$PROVIDER_VERIFY_OUTCOME" == "success" ]] \
+             && [[ "$PREPARE_OUTCOME" == "success" ]]; then
+            if [[ "$INSTALL_OUTCOME" != "success" ]] \
+               || [[ "$SCAN_OUTCOME" != "success" ]]; then
+              status=scanner_error
+              error_type=scanner_execution_error
+            elif [[ "$NORMALIZE_OUTCOME" != "success" ]] \
+               || [[ "$VALIDATE_OUTCOME" != "success" ]]; then
+              status=report_processing_error
+              error_type=report_processing_error
+            elif [[ "$code" == "0" || "$code" == "1" ]]; then
+              if count=$(jq -er \
+                'if type == "array" then length else error("not an array") end' \
+                "$out_dir/findings.json" 2>/dev/null) \
+                 && [[ "$count" =~ ^[0-9]+$ ]]; then
+                findings="$count"
+                if [[ "$code" == "0" && "$findings" -eq 0 ]]; then
+                  status=clean
+                  error_type=""
+                elif [[ "$code" == "1" && "$findings" -gt 0 ]]; then
+                  status=findings
+                  error_type=""
+                else
+                  status=report_processing_error
+                  error_type=exit_code_report_mismatch
+                fi
+              else
+                status=report_processing_error
+                error_type=invalid_normalized_findings
+              fi
+            else
+              status=scanner_error
+              error_type=scanner_execution_error
+            fi
+          fi
+
+          if [[ "$status" != "clean" && "$status" != "findings" ]]; then
+            findings=0
+            rm -f -- "$out_dir/findings.json"
+          fi
+
+          if ! jq -n \
+            --arg scanner "osv-scanner" \
+            --arg version "$OSV_SCANNER_VERSION" \
+            --arg status "$status" \
+            --arg error_type "$error_type" \
+            --argjson findings "$findings" \
+            --argjson exit_code "$code" \
+            --arg output_path "findings.json" \
+            --arg install_started "$INSTALL_STARTED" \
+            --arg install_finished "$INSTALL_FINISHED" \
+            --arg scan_started "$SCAN_STARTED" \
+            --arg scan_finished "$SCAN_FINISHED" \
+            --arg event "$EVENT_NAME" \
+            --arg event_action "$EVENT_ACTION" \
+            --arg repository "$CONSUMER_REPOSITORY" \
+            --arg commit "$CONSUMER_COMMIT_SHA" \
+            '{scanner:$scanner, version:$version, status:$status, error_type:
+                (if $error_type == "" then null else $error_type end),
+              findings:$findings, exit_code:$exit_code, output_path:$output_path,
+              install_started:(if $install_started == "" then null else $install_started end),
+              install_finished:(if $install_finished == "" then null else $install_finished end),
+              scan_started:(if $scan_started == "" then null else $scan_started end),
+              scan_finished:(if $scan_finished == "" then null else $scan_finished end),
+              event:$event, event_action:(if $event_action == "" then null else $event_action end),
+              repository:$repository, commit:$commit}' \
+            > "$out_dir/status.json.tmp"; then
+            rm -f -- "$out_dir/status.json.tmp"
+            echo "::error::Could not generate the OSV status record."
+            exit 1
+          fi
+          if ! mv -f -- "$out_dir/status.json.tmp" "$out_dir/status.json"; then
+            rm -f -- "$out_dir/status.json.tmp"
+            echo "::error::Could not save the OSV status record."
+            exit 1
+          fi
+
+          {
+            echo "scan_status=$status"
+            echo "findings_count=$findings"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$status" == "error" || "$status" == "scanner_error" \
+             || "$status" == "report_processing_error" ]]; then
+            echo "::error::OSV scan did not complete successfully (${error_type})."
+            exit 1
+          fi
+          echo "OSV-Scanner finished: status=${status}, findings=${findings}."
+
+      - name: Upload sanitized OSV scan results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: osv-scan
+          path: |
+            ${{ runner.temp }}/osv-scan/findings.json
+            ${{ runner.temp }}/osv-scan/status.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Clean up OSV temporary files
+        if: always()
+        run: |
+          set -uo pipefail
+
+          cleanup_failed=0
+          rm -rf -- "$RUNNER_TEMP/osv-raw" \
+            "$RUNNER_TEMP/osv-scanner" \
+            || cleanup_failed=1
+          rm -f -- "$RUNNER_TEMP/osv-install.log" \
+            || cleanup_failed=1
+          if [[ "$cleanup_failed" -ne 0 ]]; then
+            echo "::error::Could not remove all OSV temporary files."
+            exit 1
+          fi
+
   gate:
     name: Secure Code Gate
     runs-on: ubuntu-latest

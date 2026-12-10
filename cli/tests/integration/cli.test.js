@@ -4,6 +4,7 @@ import test from "node:test";
 import { createProgram } from "../../src/cli.js";
 import { GitleaksScanError } from "../../src/gitleaks/scan.js";
 import { SemgrepScanError } from "../../src/semgrep/scan.js";
+import { OSVScanError } from "../../src/osv/scan.js";
 
 const gitleaksFinding = {
   tool: "gitleaks",
@@ -33,9 +34,29 @@ const semgrepFinding = {
   },
 };
 
+const osvFinding = {
+  tool: "osv-scanner",
+  ruleId: "GHSA-c3h9-896r-86jm",
+  severity: "high",
+  originalSeverity: "HIGH",
+  title: "github.com/gogo/protobuf@1.3.1",
+  message:
+    "An issue was discovered in GoGo Protobuf before 1.3.2. " +
+    "plugin/unmarshal/unmarshal.go lacks certain index validation, " +
+    'aka the "skippy peanut butter" issue.',
+  file: "go.mod",
+  line: null,
+  metadata: {
+    ecosystem: "Go",
+    packageName: "github.com/gogo/protobuf",
+    packageVersion: "1.3.1",
+  },
+};
+
 async function runCli({
   gitleaksScan = async () => [],
   semgrepScan = async () => [],
+  osvScan = async () => [],
   source = "./source",
 } = {}) {
   let output = "";
@@ -44,6 +65,7 @@ async function runCli({
   const program = createProgram({
     gitleaksScan,
     semgrepScan,
+    osvScan,
     stdout: { write: (text) => (output += text) },
     stderr: { write: (text) => (errorOutput += text) },
     setExitCode: (code) => {
@@ -60,7 +82,7 @@ async function runCli({
   };
 }
 
-test("returns an empty array and exit code 0 when both scanners are clean", async () => {
+test("returns an empty array and exit code 0 when all scanners are clean", async () => {
   const calls = [];
   const result = await runCli({
     gitleaksScan: async (source) => {
@@ -71,6 +93,10 @@ test("returns an empty array and exit code 0 when both scanners are clean", asyn
       calls.push(["semgrep", source]);
       return [];
     },
+    osvScan: async (source) => {
+      calls.push(["osv", source]);
+      return [];
+    },
   });
 
   assert.deepEqual(result.findings, []);
@@ -78,24 +104,35 @@ test("returns an empty array and exit code 0 when both scanners are clean", asyn
   assert.deepEqual(calls, [
     ["gitleaks", "./source"],
     ["semgrep", "./source"],
+    ["osv", "./source"],
   ]);
 });
 
-test("starts both scans before waiting for either result", async () => {
+test("starts all scans before waiting for any result", async () => {
   let semgrepStarted = false;
+  let osvStarted = false;
   const result = await runCli({
     gitleaksScan: async () => {
       await Promise.resolve();
       assert.equal(semgrepStarted, true);
+      assert.equal(osvStarted, true);
       return [gitleaksFinding];
     },
     semgrepScan: async () => {
       semgrepStarted = true;
       return [semgrepFinding];
     },
+    osvScan: async () => {
+      osvStarted = true;
+      return [osvFinding];
+    },
   });
 
-  assert.deepEqual(result.findings, [gitleaksFinding, semgrepFinding]);
+  assert.deepEqual(result.findings, [
+    gitleaksFinding,
+    semgrepFinding,
+    osvFinding,
+  ]);
   assert.equal(result.exitCode, 2);
 });
 
@@ -115,13 +152,26 @@ test("returns exit code 2 for Semgrep-only findings", async () => {
   assert.equal(result.exitCode, 2);
 });
 
-test("concatenates normalized findings in scanner order without reshaping them", async () => {
+test("returns exit code 2 for OSV-only findings with a null line", async () => {
+  const result = await runCli({ osvScan: async () => [osvFinding] });
+
+  assert.deepEqual(result.findings, [osvFinding]);
+  assert.equal(result.findings[0].line, null);
+  assert.equal(result.exitCode, 2);
+});
+
+test("concatenates findings in Gitleaks, Semgrep, OSV order without reshaping", async () => {
   const result = await runCli({
     gitleaksScan: async () => [gitleaksFinding],
     semgrepScan: async () => [semgrepFinding],
+    osvScan: async () => [osvFinding],
   });
 
-  assert.deepEqual(result.findings, [gitleaksFinding, semgrepFinding]);
+  assert.deepEqual(result.findings, [
+    gitleaksFinding,
+    semgrepFinding,
+    osvFinding,
+  ]);
   assert.equal(result.exitCode, 2);
   for (const finding of result.findings) {
     assert.deepEqual(Object.keys(finding), [
@@ -138,8 +188,9 @@ test("concatenates normalized findings in scanner order without reshaping them",
   }
 });
 
-test("waits for both scans and emits no partial findings when Gitleaks fails", async () => {
+test("waits for all scans and emits no partial findings when Gitleaks fails", async () => {
   let semgrepCalled = false;
+  let osvCalled = false;
   const result = await runCli({
     gitleaksScan: async () => {
       await Promise.resolve();
@@ -150,12 +201,17 @@ test("waits for both scans and emits no partial findings when Gitleaks fails", a
       await Promise.resolve();
       return [semgrepFinding];
     },
+    osvScan: async () => {
+      osvCalled = true;
+      return [osvFinding];
+    },
   });
 
   assert.equal(result.output, "");
   assert.equal(result.exitCode, 1);
   assert.match(result.errorOutput, /Gitleaks failed safely/);
   assert.equal(semgrepCalled, true);
+  assert.equal(osvCalled, true);
 });
 
 test("fails and emits no partial findings when Semgrep fails", async () => {
@@ -165,13 +221,26 @@ test("fails and emits no partial findings when Semgrep fails", async () => {
       throw new SemgrepScanError("Semgrep failed safely.");
     },
   });
-
   assert.equal(result.output, "");
   assert.equal(result.exitCode, 1);
   assert.match(result.errorOutput, /Semgrep failed safely/);
 });
 
-test("returns an error without partial findings when both scanners fail", async () => {
+test("fails and emits no partial findings when OSV-Scanner fails", async () => {
+  const result = await runCli({
+    gitleaksScan: async () => [gitleaksFinding],
+    semgrepScan: async () => [semgrepFinding],
+    osvScan: async () => {
+      throw new OSVScanError("OSV-Scanner failed safely.");
+    },
+  });
+
+  assert.equal(result.output, "");
+  assert.equal(result.exitCode, 1);
+  assert.match(result.errorOutput, /OSV-Scanner failed safely/);
+});
+
+test("returns an error without partial findings when all scanners fail", async () => {
   const calls = [];
   const result = await runCli({
     gitleaksScan: async () => {
@@ -182,9 +251,13 @@ test("returns an error without partial findings when both scanners fail", async 
       calls.push("semgrep");
       throw new SemgrepScanError("Semgrep failed safely.");
     },
+    osvScan: async () => {
+      calls.push("osv");
+      throw new OSVScanError("OSV-Scanner failed safely.");
+    },
   });
 
-  assert.deepEqual(calls, ["gitleaks", "semgrep"]);
+  assert.deepEqual(calls, ["gitleaks", "semgrep", "osv"]);
   assert.equal(result.output, "");
   assert.equal(result.findings, undefined);
   assert.equal(result.exitCode, 1);
