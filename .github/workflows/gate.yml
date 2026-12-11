@@ -751,6 +751,9 @@ jobs:
     outputs:
       scan_status: ${{ steps.status.outputs.scan_status }}
       findings_count: ${{ steps.status.outputs.findings_count }}
+      comparison_status: ${{ steps.status.outputs.comparison_status }}
+      pr_scan_status: ${{ steps.status.outputs.pr_scan_status }}
+      base_scan_status: ${{ steps.status.outputs.base_scan_status }}
     env:
       OSV_SCANNER_VERSION: "2.7.1"
     steps:
@@ -763,6 +766,19 @@ jobs:
           path: .gate-consumer
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Validate PR base commit
+        id: validate_base
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The pull request base commit is missing or invalid."
+            exit 1
+          fi
 
       - name: Validate provider workflow identity
         id: provider_identity
@@ -791,7 +807,48 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify trusted provider checkout and processor
+      - name: Check out exact PR base commit
+        id: base
+        if: github.event_name == 'pull_request' && steps.validate_base.outcome == 'success'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .gate-base
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact PR base checkout
+        id: verify_base
+        if: github.event_name == 'pull_request' && steps.base.outcome == 'success'
+        env:
+          PROVIDER_REPO: ${{ github.repository }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_DIR: ${{ github.workspace }}/.gate-base
+        run: |
+          set -euo pipefail
+
+          if [[ ! -d "$BASE_DIR" || -L "$BASE_DIR" ]] \
+             || [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The exact PR base checkout is missing or invalid."
+            exit 1
+          fi
+          base_head=$(git -C "$BASE_DIR" rev-parse HEAD 2>/dev/null) \
+            || { echo "::error::Could not verify the PR base checkout commit."; exit 1; }
+          if [[ "$base_head" != "$PR_BASE_SHA" ]]; then
+            echo "::error::The base checkout does not match the requested PR base commit."
+            exit 1
+          fi
+          base_remote=$(git -C "$BASE_DIR" remote get-url origin 2>/dev/null) \
+            || { echo "::error::Could not verify the PR base checkout repository."; exit 1; }
+          expected_remote="https://github.com/${PROVIDER_REPO}"
+          if [[ "$base_remote" != "$expected_remote" ]] \
+             && [[ "$base_remote" != "${expected_remote}.git" ]]; then
+            echo "::error::The base checkout does not match the consumer repository."
+            exit 1
+          fi
+
+      - name: Verify trusted provider checkout and OSV tools
         id: verify_provider
         env:
           PROVIDER_REPO: ${{ steps.provider_identity.outputs.repository }}
@@ -801,6 +858,7 @@ jobs:
 
           provider="$GITHUB_WORKSPACE/.gate-provider"
           processor="cli/src/osv/process-report-file.js"
+          comparator="cli/src/osv/compare-findings.js"
           die() {
             echo "::error::$1"
             exit 1
@@ -824,19 +882,21 @@ jobs:
             die "The provider checkout is not at the expected workflow commit."
           fi
 
-          if ! entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$processor" 2>/dev/null); then
-            die "Could not verify the report processor in the provider commit."
-          fi
-          metadata="${entry%%$'\t'*}"
-          read -r mode object_type _ <<< "$metadata"
-          if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-             || [[ "$object_type" != "blob" ]]; then
-            die "The provider report processor is missing or is not a regular file."
-          fi
-          if [[ ! -f "$provider/$processor" || -L "$provider/$processor" ]] \
-             || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$processor"; then
-            die "The checked-out report processor differs from the trusted provider commit."
-          fi
+          for tool in "$processor" "$comparator"; do
+            if ! entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$tool" 2>/dev/null); then
+              die "Could not verify a trusted OSV tool in the provider commit."
+            fi
+            metadata="${entry%%$'\t'*}"
+            read -r mode object_type _ <<< "$metadata"
+            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
+               || [[ "$object_type" != "blob" ]]; then
+              die "A trusted OSV tool is missing or is not a regular file."
+            fi
+            if [[ ! -f "$provider/$tool" || -L "$provider/$tool" ]] \
+               || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$tool"; then
+              die "A checked-out OSV tool differs from the trusted provider commit."
+            fi
+          done
 
       - name: Install OSV-Scanner v2.7.1 with official checksum verification
         id: install
@@ -913,18 +973,21 @@ jobs:
 
           consumer_dir="$GITHUB_WORKSPACE/.gate-consumer"
           raw_dir="$RUNNER_TEMP/osv-raw"
+          compare_dir="$RUNNER_TEMP/osv-compare"
           out_dir="$RUNNER_TEMP/osv-scan"
           if [[ ! -d "$consumer_dir" || -L "$consumer_dir" ]]; then
             echo "::error::The consumer checkout is missing or invalid."
             exit 1
           fi
-          mkdir -p "$raw_dir" "$out_dir"
-          rm -f -- "$raw_dir/report.json" "$raw_dir/osv-scanner.log" \
-            "$out_dir/findings.json" "$out_dir/status.json" \
-            "$out_dir/status.json.tmp"
+          mkdir -p "$raw_dir" "$compare_dir" "$out_dir"
+          rm -f -- "$raw_dir/"* "$compare_dir/"* "$out_dir/"*
+          printf '[]\n' > "$compare_dir/pr-findings.json"
+          printf '[]\n' > "$compare_dir/base-findings.json"
+          printf '[]\n' > "$out_dir/new-findings.json"
+          printf '[]\n' > "$out_dir/existing-findings.json"
 
           consumer_real=$(realpath -e "$consumer_dir")
-          for directory in "$raw_dir" "$out_dir"; do
+          for directory in "$raw_dir" "$compare_dir" "$out_dir"; do
             directory_real=$(realpath -e "$directory")
             if [[ "$directory_real" == "$consumer_real" ]] \
                || [[ "$directory_real" == "$consumer_real/"* ]]; then
@@ -932,111 +995,281 @@ jobs:
               exit 1
             fi
           done
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            if [[ ! -d "$GITHUB_WORKSPACE/.gate-base" \
+               || -L "$GITHUB_WORKSPACE/.gate-base" ]]; then
+              echo "::error::The exact PR base checkout is missing or invalid."
+              exit 1
+            fi
+            base_real=$(realpath -e "$GITHUB_WORKSPACE/.gate-base")
+            if [[ "$base_real" == "$consumer_real" \
+               || "$base_real" == "$consumer_real/"* ]]; then
+              echo "::error::The PR base checkout must remain separate from the PR checkout."
+              exit 1
+            fi
+          fi
 
-      - name: Run recursive OSV-Scanner source scan
-        id: scan
-        if: always() && steps.consumer.outcome == 'success' && steps.provider_identity.outcome == 'success' && steps.provider.outcome == 'success' && steps.verify_provider.outcome == 'success' && steps.install.outcome == 'success' && steps.prepare.outcome == 'success'
+      - name: Run OSV-Scanner on PR commit
+        id: pr_scan
+        if: always() && steps.consumer.outcome == 'success' && steps.provider_identity.outcome == 'success' && steps.provider.outcome == 'success' && steps.verify_provider.outcome == 'success' && steps.install.outcome == 'success' && steps.prepare.outcome == 'success' && (github.event_name != 'pull_request' || (steps.validate_base.outcome == 'success' && steps.base.outcome == 'success' && steps.verify_base.outcome == 'success'))
         continue-on-error: true
         env:
           OSV_BINARY: ${{ runner.temp }}/osv-scanner/osv-scanner
-          CONSUMER_DIR: ${{ github.workspace }}/.gate-consumer
-          RAW_REPORT: ${{ runner.temp }}/osv-raw/report.json
-          SCAN_LOG: ${{ runner.temp }}/osv-raw/osv-scanner.log
+          SCAN_DIR: ${{ github.workspace }}/.gate-consumer
+          RAW_REPORT: ${{ runner.temp }}/osv-raw/pr-report.json
+          SCAN_LOG: ${{ runner.temp }}/osv-raw/pr-scan.log
         run: |
           set -uo pipefail
 
-          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if [[ ! -x "$OSV_BINARY" || ! -d "$CONSUMER_DIR" || -L "$CONSUMER_DIR" ]]; then
+          if [[ ! -x "$OSV_BINARY" || ! -d "$SCAN_DIR" || -L "$SCAN_DIR" ]]; then
             echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::OSV-Scanner or the consumer source directory is unavailable."
+            echo "::error::OSV-Scanner or the PR source directory is unavailable."
             exit 1
           fi
-
-          if (cd "$CONSUMER_DIR" && "$OSV_BINARY" scan source \
+          if (cd "$SCAN_DIR" && "$OSV_BINARY" scan source \
             -r --format json --verbosity error \
             --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
             scanner_exit_code=0
           else
             scanner_exit_code=$?
           fi
-
-          scan_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "finished=$scan_finished" >> "$GITHUB_OUTPUT"
+          echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
-
           case "$scanner_exit_code" in
             0|1) ;;
             *)
-              echo "::error::OSV-Scanner failed with exit code ${scanner_exit_code}; diagnostics were withheld."
+              echo "::error::OSV-Scanner failed on the PR commit with exit code ${scanner_exit_code}; diagnostics were withheld."
               exit 1
               ;;
           esac
 
-      - name: Normalize OSV report with trusted provider adapter
-        id: normalize
-        if: always() && steps.scan.outcome == 'success'
+      - name: Normalize PR OSV report with trusted provider adapter
+        id: pr_normalize
+        if: always() && steps.pr_scan.outcome == 'success'
         continue-on-error: true
         env:
           PROCESSOR: ${{ github.workspace }}/.gate-provider/cli/src/osv/process-report-file.js
-          CONSUMER_DIR: ${{ github.workspace }}/.gate-consumer
-          RAW_REPORT: ${{ runner.temp }}/osv-raw/report.json
-          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-scan/findings.json
-          PROCESSOR_LOG: ${{ runner.temp }}/osv-raw/osv-process.log
+          SCAN_DIR: ${{ github.workspace }}/.gate-consumer
+          RAW_REPORT: ${{ runner.temp }}/osv-raw/pr-report.json
+          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/pr-findings.json
+          PROCESSOR_LOG: ${{ runner.temp }}/osv-raw/pr-process.log
         run: |
           set -uo pipefail
-
           if [[ ! -f "$PROCESSOR" || -L "$PROCESSOR" ]]; then
             echo "::error::The trusted OSV report processor is missing or invalid."
             exit 1
           fi
           if [[ ! -s "$RAW_REPORT" ]]; then
-            echo "::error::OSV-Scanner completed without producing a JSON report."
+            echo "::error::The PR OSV scan completed without producing a report."
             exit 1
           fi
-
-          if ! (cd "$CONSUMER_DIR" && node "$PROCESSOR" \
+          if ! (cd "$SCAN_DIR" && node "$PROCESSOR" \
             "$RAW_REPORT" "$FINDINGS_OUTPUT") > "$PROCESSOR_LOG" 2>&1; then
             rm -f -- "$FINDINGS_OUTPUT"
-            echo "::error::The OSV report failed validation or processing."
+            echo "::error::The PR OSV report failed validation or processing."
             exit 1
           fi
           if ! jq -e 'type == "array"' "$FINDINGS_OUTPUT" >/dev/null 2>&1; then
             rm -f -- "$FINDINGS_OUTPUT"
-            echo "::error::The OSV processor did not produce a findings array."
+            echo "::error::The trusted OSV processor did not produce PR findings as an array."
             exit 1
           fi
 
-      - name: Validate OSV exit code and normalized findings
-        id: validate
-        if: always() && steps.normalize.outcome == 'success'
+      - name: Run OSV-Scanner on exact PR base commit
+        id: base_scan
+        if: always() && github.event_name == 'pull_request' && steps.base.outcome == 'success' && steps.verify_base.outcome == 'success' && steps.install.outcome == 'success' && steps.prepare.outcome == 'success'
         continue-on-error: true
         env:
-          SCANNER_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
-          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-scan/findings.json
+          OSV_BINARY: ${{ runner.temp }}/osv-scanner/osv-scanner
+          SCAN_DIR: ${{ github.workspace }}/.gate-base
+          RAW_REPORT: ${{ runner.temp }}/osv-raw/base-report.json
+          SCAN_LOG: ${{ runner.temp }}/osv-raw/base-scan.log
         run: |
           set -uo pipefail
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "exit_code=null" >> "$GITHUB_OUTPUT"
+          if [[ ! -x "$OSV_BINARY" || ! -d "$SCAN_DIR" || -L "$SCAN_DIR" ]]; then
+            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+            echo "::error::OSV-Scanner or the exact PR base source directory is unavailable."
+            exit 1
+          fi
+          if (cd "$SCAN_DIR" && "$OSV_BINARY" scan source \
+            -r --format json --verbosity error \
+            --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
+            scanner_exit_code=0
+          else
+            scanner_exit_code=$?
+          fi
+          echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
+          case "$scanner_exit_code" in
+            0|1) ;;
+            *)
+              echo "::error::OSV-Scanner failed on the PR base commit with exit code ${scanner_exit_code}; diagnostics were withheld."
+              exit 1
+              ;;
+          esac
 
+      - name: Normalize base OSV report with trusted provider adapter
+        id: base_normalize
+        if: >-
+          always() &&
+          github.event_name == 'pull_request' &&
+          steps.verify_provider.outcome == 'success' &&
+          steps.base_scan.outcome == 'success'
+        continue-on-error: true
+        env:
+          PROCESSOR: ${{ github.workspace }}/.gate-provider/cli/src/osv/process-report-file.js
+          SCAN_DIR: ${{ github.workspace }}/.gate-base
+          RAW_REPORT: ${{ runner.temp }}/osv-raw/base-report.json
+          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/base-findings.json
+          PROCESSOR_LOG: ${{ runner.temp }}/osv-raw/base-process.log
+        run: |
+          set -uo pipefail
+          if [[ ! -f "$PROCESSOR" || -L "$PROCESSOR" ]]; then
+            echo "::error::The trusted OSV report processor is missing or invalid."
+            exit 1
+          fi
+          if [[ ! -s "$RAW_REPORT" ]]; then
+            echo "::error::The base OSV scan completed without producing a report."
+            exit 1
+          fi
+          if ! (cd "$SCAN_DIR" && node "$PROCESSOR" \
+            "$RAW_REPORT" "$FINDINGS_OUTPUT") > "$PROCESSOR_LOG" 2>&1; then
+            rm -f -- "$FINDINGS_OUTPUT"
+            echo "::error::The base OSV report failed validation or processing."
+            exit 1
+          fi
+          if ! jq -e 'type == "array"' "$FINDINGS_OUTPUT" >/dev/null 2>&1; then
+            rm -f -- "$FINDINGS_OUTPUT"
+            echo "::error::The trusted OSV processor did not produce base findings as an array."
+            exit 1
+          fi
+
+      - name: Validate PR OSV exit code and findings
+        id: validate_pr
+        if: always() && steps.pr_normalize.outcome == 'success'
+        continue-on-error: true
+        env:
+          SCANNER_EXIT_CODE: ${{ steps.pr_scan.outputs.exit_code }}
+          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/pr-findings.json
+        run: |
+          set -uo pipefail
           if [[ ! "$SCANNER_EXIT_CODE" =~ ^[01]$ ]]; then
-            echo "::error::OSV-Scanner returned an unexpected exit code."
+            echo "::error::OSV-Scanner returned an unexpected PR exit code."
             exit 1
           fi
           if ! count=$(jq -er \
             'if type == "array" then length else error("not an array") end' \
             "$FINDINGS_OUTPUT" 2>/dev/null) \
              || [[ ! "$count" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not count normalized OSV findings."
+            echo "::error::Could not count normalized PR OSV findings."
             exit 1
           fi
-
           if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
              || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]]; then
-            echo "::error::OSV-Scanner exit code ${SCANNER_EXIT_CODE} does not match ${count} normalized vulnerability findings."
+            echo "::error::The PR OSV exit code does not match the normalized findings count."
             exit 1
           fi
           echo "findings_count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Validate base OSV exit code and findings
+        id: validate_base_report
+        if: always() && github.event_name == 'pull_request' && steps.base_normalize.outcome == 'success'
+        continue-on-error: true
+        env:
+          SCANNER_EXIT_CODE: ${{ steps.base_scan.outputs.exit_code }}
+          FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/base-findings.json
+        run: |
+          set -uo pipefail
+          if [[ ! "$SCANNER_EXIT_CODE" =~ ^[01]$ ]]; then
+            echo "::error::OSV-Scanner returned an unexpected base exit code."
+            exit 1
+          fi
+          if ! count=$(jq -er \
+            'if type == "array" then length else error("not an array") end' \
+            "$FINDINGS_OUTPUT" 2>/dev/null) \
+             || [[ ! "$count" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not count normalized base OSV findings."
+            exit 1
+          fi
+          if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
+             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]]; then
+            echo "::error::The base OSV exit code does not match the normalized findings count."
+            exit 1
+          fi
+          echo "findings_count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Compare PR findings against base findings
+        id: compare
+        if: >-
+          always() &&
+          github.event_name == 'pull_request' &&
+          steps.verify_provider.outcome == 'success' &&
+          steps.validate_pr.outcome == 'success' &&
+          steps.validate_base_report.outcome == 'success'
+        continue-on-error: true
+        env:
+          COMPARATOR: ${{ github.workspace }}/.gate-provider/cli/src/osv/compare-findings.js
+          PR_FINDINGS: ${{ runner.temp }}/osv-compare/pr-findings.json
+          BASE_FINDINGS: ${{ runner.temp }}/osv-compare/base-findings.json
+          NEW_FINDINGS: ${{ runner.temp }}/osv-scan/new-findings.json
+          EXISTING_FINDINGS: ${{ runner.temp }}/osv-scan/existing-findings.json
+        run: |
+          set -uo pipefail
+          if [[ ! -f "$COMPARATOR" || -L "$COMPARATOR" ]]; then
+            echo "::error::The trusted OSV comparison utility is missing or invalid."
+            exit 1
+          fi
+          if ! node "$COMPARATOR" "$PR_FINDINGS" "$BASE_FINDINGS" \
+            "$NEW_FINDINGS" "$EXISTING_FINDINGS" \
+            > "$RUNNER_TEMP/osv-raw/compare.log" 2>&1; then
+            rm -f -- "$NEW_FINDINGS" "$EXISTING_FINDINGS"
+            echo "::error::The normalized OSV findings could not be compared."
+            exit 1
+          fi
+          if ! jq -e 'type == "array"' "$NEW_FINDINGS" >/dev/null 2>&1 \
+             || ! jq -e 'type == "array"' "$EXISTING_FINDINGS" >/dev/null 2>&1; then
+            rm -f -- "$NEW_FINDINGS" "$EXISTING_FINDINGS"
+            echo "::error::The OSV comparison did not produce valid findings arrays."
+            exit 1
+          fi
+          pr_count=$(jq 'length' "$PR_FINDINGS")
+          new_count=$(jq 'length' "$NEW_FINDINGS")
+          existing_count=$(jq 'length' "$EXISTING_FINDINGS")
+          if [[ "$pr_count" -ne $((new_count + existing_count)) ]]; then
+            rm -f -- "$NEW_FINDINGS" "$EXISTING_FINDINGS"
+            echo "::error::The OSV comparison did not partition all PR findings."
+            exit 1
+          fi
+          {
+            echo "pr_findings_count=$pr_count"
+            echo "new_findings_count=$new_count"
+            echo "existing_findings_count=$existing_count"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare non-PR OSV findings
+        id: non_pr
+        if: always() && github.event_name != 'pull_request' && steps.validate_pr.outcome == 'success'
+        continue-on-error: true
+        env:
+          PR_FINDINGS: ${{ runner.temp }}/osv-compare/pr-findings.json
+          NEW_FINDINGS: ${{ runner.temp }}/osv-scan/new-findings.json
+          EXISTING_FINDINGS: ${{ runner.temp }}/osv-scan/existing-findings.json
+        run: |
+          set -uo pipefail
+          if ! cp -- "$PR_FINDINGS" "$NEW_FINDINGS" \
+             || ! printf '[]\n' > "$EXISTING_FINDINGS"; then
+            echo "::error::Could not prepare non-PR OSV findings."
+            exit 1
+          fi
+          count=$(jq 'length' "$NEW_FINDINGS") || exit 1
+          {
+            echo "new_findings_count=$count"
+            echo "existing_findings_count=0"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Generate OSV status.json
         id: status
@@ -1044,22 +1277,39 @@ jobs:
         env:
           INSTALL_STARTED: ${{ steps.install.outputs.started }}
           INSTALL_FINISHED: ${{ steps.install.outputs.finished }}
-          SCAN_STARTED: ${{ steps.scan.outputs.started }}
-          SCAN_FINISHED: ${{ steps.scan.outputs.finished }}
-          SCANNER_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          PR_SCAN_STARTED: ${{ steps.pr_scan.outputs.started }}
+          PR_SCAN_FINISHED: ${{ steps.pr_scan.outputs.finished }}
+          PR_SCANNER_EXIT_CODE: ${{ steps.pr_scan.outputs.exit_code }}
+          PR_FINDINGS_COUNT: ${{ steps.validate_pr.outputs.findings_count }}
+          COMPARED_PR_FINDINGS_COUNT: ${{ steps.compare.outputs.pr_findings_count }}
+          BASE_SCAN_STARTED: ${{ steps.base_scan.outputs.started }}
+          BASE_SCAN_FINISHED: ${{ steps.base_scan.outputs.finished }}
+          BASE_SCANNER_EXIT_CODE: ${{ steps.base_scan.outputs.exit_code }}
+          BASE_FINDINGS_COUNT: ${{ steps.validate_base_report.outputs.findings_count }}
+          NEW_FINDINGS_COUNT: ${{ steps.compare.outputs.new_findings_count || steps.non_pr.outputs.new_findings_count }}
+          EXISTING_FINDINGS_COUNT: ${{ steps.compare.outputs.existing_findings_count || steps.non_pr.outputs.existing_findings_count }}
           CONSUMER_OUTCOME: ${{ steps.consumer.outcome }}
+          VALIDATE_BASE_OUTCOME: ${{ steps.validate_base.outcome }}
+          BASE_CHECKOUT_OUTCOME: ${{ steps.base.outcome }}
+          BASE_VERIFY_OUTCOME: ${{ steps.verify_base.outcome }}
           PROVIDER_IDENTITY_OUTCOME: ${{ steps.provider_identity.outcome }}
           PROVIDER_OUTCOME: ${{ steps.provider.outcome }}
           PROVIDER_VERIFY_OUTCOME: ${{ steps.verify_provider.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
-          SCAN_OUTCOME: ${{ steps.scan.outcome }}
-          NORMALIZE_OUTCOME: ${{ steps.normalize.outcome }}
-          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          PR_SCAN_OUTCOME: ${{ steps.pr_scan.outcome }}
+          PR_NORMALIZE_OUTCOME: ${{ steps.pr_normalize.outcome }}
+          VALIDATE_PR_OUTCOME: ${{ steps.validate_pr.outcome }}
+          BASE_SCAN_OUTCOME: ${{ steps.base_scan.outcome }}
+          BASE_NORMALIZE_OUTCOME: ${{ steps.base_normalize.outcome }}
+          VALIDATE_BASE_REPORT_OUTCOME: ${{ steps.validate_base_report.outcome }}
+          COMPARE_OUTCOME: ${{ steps.compare.outcome }}
+          NON_PR_OUTCOME: ${{ steps.non_pr.outcome }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           CONSUMER_REPOSITORY: ${{ github.repository }}
           CONSUMER_COMMIT_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -uo pipefail
 
@@ -1068,88 +1318,234 @@ jobs:
             echo "::error::Could not create the OSV artifact directory."
             exit 1
           fi
-          if ! rm -f -- "$out_dir/status.json" "$out_dir/status.json.tmp"; then
-            echo "::error::Could not clear stale OSV status records."
-            exit 1
+          pr_code=null
+          if [[ "$PR_SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
+            pr_code="$PR_SCANNER_EXIT_CODE"
+          fi
+          base_code=null
+          if [[ "$BASE_SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
+            base_code="$BASE_SCANNER_EXIT_CODE"
+          fi
+          pr_findings=0
+          pr_findings_json=null
+          findings_json=null
+          if [[ "$PR_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
+            pr_findings="$PR_FINDINGS_COUNT"
+            pr_findings_json="$PR_FINDINGS_COUNT"
+            findings_json="$PR_FINDINGS_COUNT"
+          fi
+          base_findings_json=null
+          if [[ "$BASE_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
+            base_findings_json="$BASE_FINDINGS_COUNT"
+          fi
+          new_findings=0
+          if [[ "$NEW_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
+            new_findings="$NEW_FINDINGS_COUNT"
+          fi
+          existing_findings=0
+          if [[ "$EXISTING_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
+            existing_findings="$EXISTING_FINDINGS_COUNT"
+          fi
+          new_findings_json=null
+          existing_findings_json=null
+          policy_findings_count=""
+
+          pr_scan_status=error
+          if [[ "$PR_SCAN_OUTCOME" == "success" ]] \
+             && [[ "$PR_NORMALIZE_OUTCOME" == "success" ]] \
+             && [[ "$VALIDATE_PR_OUTCOME" == "success" ]]; then
+            pr_scan_status=success
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$BASE_CHECKOUT_OUTCOME" == "success" ]] \
+               && [[ "$BASE_VERIFY_OUTCOME" == "success" ]] \
+               && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
+               && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
+               && [[ "$VALIDATE_BASE_REPORT_OUTCOME" == "success" ]]; then
+              base_scan_status=success
+            elif [[ "$BASE_CHECKOUT_OUTCOME" == "failure" ]] \
+               || [[ "$BASE_VERIFY_OUTCOME" == "failure" ]] \
+               || [[ "$BASE_SCAN_OUTCOME" == "failure" ]] \
+               || [[ "$BASE_NORMALIZE_OUTCOME" == "failure" ]] \
+               || [[ "$VALIDATE_BASE_REPORT_OUTCOME" == "failure" ]]; then
+              base_scan_status=error
+            else
+              base_scan_status=not_run
+            fi
+          else
+            base_scan_status=not_applicable
           fi
 
-          code=null
-          if [[ "$SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
-            code="$SCANNER_EXIT_CODE"
-          fi
-          status=error
+          status=workflow_error
           error_type=workflow_error
-          findings=0
+          comparison_status=not_run
+          comparison_applicable=false
+          scan_status=error
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            comparison_status=not_applicable
+          else
+            comparison_applicable=true
+          fi
 
-          if [[ "$CONSUMER_OUTCOME" == "success" ]] \
-             && [[ "$PROVIDER_IDENTITY_OUTCOME" == "success" ]] \
-             && [[ "$PROVIDER_OUTCOME" == "success" ]] \
-             && [[ "$PROVIDER_VERIFY_OUTCOME" == "success" ]] \
-             && [[ "$PREPARE_OUTCOME" == "success" ]]; then
-            if [[ "$INSTALL_OUTCOME" != "success" ]] \
-               || [[ "$SCAN_OUTCOME" != "success" ]]; then
+          if [[ "$CONSUMER_OUTCOME" != "success" ]]; then
+            status=workflow_error
+            error_type=consumer_checkout_error
+          elif [[ "$EVENT_NAME" == "pull_request" \
+             && "$VALIDATE_BASE_OUTCOME" != "success" ]]; then
+            status=base_sha_validation_error
+            error_type=base_sha_validation_error
+          elif [[ "$PROVIDER_IDENTITY_OUTCOME" != "success" \
+             || "$PROVIDER_OUTCOME" != "success" ]]; then
+            status=provider_setup_error
+            error_type=provider_checkout_error
+          elif [[ "$EVENT_NAME" == "pull_request" \
+             && "$BASE_CHECKOUT_OUTCOME" != "success" ]]; then
+            status=base_checkout_error
+            error_type=base_checkout_error
+          elif [[ "$EVENT_NAME" == "pull_request" \
+             && "$BASE_VERIFY_OUTCOME" != "success" ]]; then
+            status=base_checkout_error
+            error_type=base_checkout_verification_error
+          elif [[ "$PROVIDER_VERIFY_OUTCOME" != "success" ]]; then
+            status=provider_setup_error
+            error_type=trusted_tool_verification_error
+          elif [[ "$INSTALL_OUTCOME" != "success" ]]; then
+            status=scanner_error
+            error_type=scanner_install_error
+          elif [[ "$PREPARE_OUTCOME" != "success" ]]; then
+            status=workflow_error
+            error_type=scan_preparation_error
+          else
+            if [[ "$PR_SCAN_OUTCOME" != "success" ]]; then
               status=scanner_error
-              error_type=scanner_execution_error
-            elif [[ "$NORMALIZE_OUTCOME" != "success" ]] \
-               || [[ "$VALIDATE_OUTCOME" != "success" ]]; then
+              error_type=pr_scan_error
+            elif [[ "$EVENT_NAME" == "pull_request" \
+               && "$BASE_SCAN_OUTCOME" != "success" ]]; then
+              status=base_scan_error
+              error_type=base_scan_error
+            elif [[ "$PR_NORMALIZE_OUTCOME" != "success" ]] \
+               || [[ "$VALIDATE_PR_OUTCOME" != "success" ]]; then
               status=report_processing_error
-              error_type=report_processing_error
-            elif [[ "$code" == "0" || "$code" == "1" ]]; then
-              if count=$(jq -er \
-                'if type == "array" then length else error("not an array") end' \
-                "$out_dir/findings.json" 2>/dev/null) \
-                 && [[ "$count" =~ ^[0-9]+$ ]]; then
-                findings="$count"
-                if [[ "$code" == "0" && "$findings" -eq 0 ]]; then
-                  status=clean
-                  error_type=""
-                elif [[ "$code" == "1" && "$findings" -gt 0 ]]; then
+              error_type=pr_report_processing_error
+            elif [[ "$EVENT_NAME" == "pull_request" ]] \
+               && { [[ "$BASE_NORMALIZE_OUTCOME" != "success" ]] \
+                 || [[ "$VALIDATE_BASE_REPORT_OUTCOME" != "success" ]]; }; then
+              status=base_report_processing_error
+              error_type=base_report_processing_error
+            elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+              if [[ "$COMPARE_OUTCOME" == "success" ]]; then
+                if [[ "$PR_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                   && "$COMPARED_PR_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                   && "$NEW_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                   && "$EXISTING_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                   && "$PR_FINDINGS_COUNT" -eq "$COMPARED_PR_FINDINGS_COUNT" \
+                   && "$PR_FINDINGS_COUNT" -eq $((NEW_FINDINGS_COUNT + EXISTING_FINDINGS_COUNT)) ]]; then
+                  comparison_status=success
+                  scan_status=success
+                  new_findings_json="$new_findings"
+                  existing_findings_json="$existing_findings"
+                  policy_findings_count="$new_findings"
+                  if [[ "$new_findings" -gt 0 ]]; then
+                    status=findings
+                    error_type=""
+                  else
+                    status=clean
+                    error_type=""
+                  fi
+                else
+                  comparison_status=error
+                  status=comparison_error
+                  error_type=comparison_partition_mismatch
+                fi
+              else
+                comparison_status=error
+                status=comparison_error
+                error_type=comparison_error
+              fi
+            elif [[ "$NON_PR_OUTCOME" == "success" ]]; then
+              if [[ "$PR_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                 && "$NEW_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                 && "$EXISTING_FINDINGS_COUNT" =~ ^[0-9]+$ \
+                 && "$PR_FINDINGS_COUNT" -eq "$NEW_FINDINGS_COUNT" \
+                 && "$EXISTING_FINDINGS_COUNT" -eq 0 ]]; then
+                scan_status=success
+                new_findings_json="$new_findings"
+                existing_findings_json=0
+                existing_findings=0
+                policy_findings_count="$new_findings"
+                if [[ "$new_findings" -gt 0 ]]; then
                   status=findings
                   error_type=""
                 else
-                  status=report_processing_error
-                  error_type=exit_code_report_mismatch
+                  status=clean
+                  error_type=""
                 fi
               else
                 status=report_processing_error
-                error_type=invalid_normalized_findings
+                error_type=non_pr_partition_mismatch
               fi
             else
-              status=scanner_error
-              error_type=scanner_execution_error
+              status=report_processing_error
+              error_type=non_pr_findings_error
             fi
           fi
 
           if [[ "$status" != "clean" && "$status" != "findings" ]]; then
-            findings=0
-            rm -f -- "$out_dir/findings.json"
+            if ! printf '[]\n' > "$out_dir/new-findings.json" \
+               || ! printf '[]\n' > "$out_dir/existing-findings.json"; then
+              echo "::error::Could not clear OSV findings after a failed scan or comparison."
+              exit 1
+            fi
           fi
 
           if ! jq -n \
             --arg scanner "osv-scanner" \
             --arg version "$OSV_SCANNER_VERSION" \
             --arg status "$status" \
+            --arg scan_status "$scan_status" \
+            --arg comparison_status "$comparison_status" \
+            --arg pr_scan_status "$pr_scan_status" \
+            --arg base_scan_status "$base_scan_status" \
             --arg error_type "$error_type" \
-            --argjson findings "$findings" \
-            --argjson exit_code "$code" \
-            --arg output_path "findings.json" \
+            --argjson comparison_applicable "$comparison_applicable" \
+            --argjson findings "$findings_json" \
+            --argjson pr_findings "$pr_findings_json" \
+            --argjson base_findings "$base_findings_json" \
+            --argjson new_findings "$new_findings_json" \
+            --argjson existing_findings "$existing_findings_json" \
+            --argjson exit_code "$pr_code" \
+            --argjson base_exit_code "$base_code" \
+            --arg output_path "new-findings.json" \
             --arg install_started "$INSTALL_STARTED" \
             --arg install_finished "$INSTALL_FINISHED" \
-            --arg scan_started "$SCAN_STARTED" \
-            --arg scan_finished "$SCAN_FINISHED" \
+            --arg pr_scan_started "$PR_SCAN_STARTED" \
+            --arg pr_scan_finished "$PR_SCAN_FINISHED" \
+            --arg base_scan_started "$BASE_SCAN_STARTED" \
+            --arg base_scan_finished "$BASE_SCAN_FINISHED" \
             --arg event "$EVENT_NAME" \
             --arg event_action "$EVENT_ACTION" \
             --arg repository "$CONSUMER_REPOSITORY" \
             --arg commit "$CONSUMER_COMMIT_SHA" \
-            '{scanner:$scanner, version:$version, status:$status, error_type:
-                (if $error_type == "" then null else $error_type end),
-              findings:$findings, exit_code:$exit_code, output_path:$output_path,
+            --arg base_commit "$PR_BASE_SHA" \
+            '{scanner:$scanner, version:$version, status:$status,
+              scan_status:$scan_status, comparison_status:$comparison_status,
+              pr_scan_status:$pr_scan_status, base_scan_status:$base_scan_status,
+              comparison_applicable:$comparison_applicable,
+              error_type:(if $error_type == "" then null else $error_type end),
+              findings:$findings, new_findings:$new_findings,
+              existing_findings:$existing_findings, pr_findings:$pr_findings,
+              base_findings:$base_findings, exit_code:$exit_code,
+              base_exit_code:$base_exit_code,
+              output_path:$output_path,
               install_started:(if $install_started == "" then null else $install_started end),
               install_finished:(if $install_finished == "" then null else $install_finished end),
-              scan_started:(if $scan_started == "" then null else $scan_started end),
-              scan_finished:(if $scan_finished == "" then null else $scan_finished end),
+              scan_started:(if $pr_scan_started == "" then null else $pr_scan_started end),
+              scan_finished:(if $pr_scan_finished == "" then null else $pr_scan_finished end),
+              base_scan_started:(if $base_scan_started == "" then null else $base_scan_started end),
+              base_scan_finished:(if $base_scan_finished == "" then null else $base_scan_finished end),
               event:$event, event_action:(if $event_action == "" then null else $event_action end),
-              repository:$repository, commit:$commit}' \
+              repository:$repository, commit:$commit,
+              base_commit:(if $base_commit == "" then null else $base_commit end)}' \
             > "$out_dir/status.json.tmp"; then
             rm -f -- "$out_dir/status.json.tmp"
             echo "::error::Could not generate the OSV status record."
@@ -1163,24 +1559,24 @@ jobs:
 
           {
             echo "scan_status=$status"
-            echo "findings_count=$findings"
+            echo "findings_count=$policy_findings_count"
+            echo "comparison_status=$comparison_status"
+            echo "pr_scan_status=$pr_scan_status"
+            echo "base_scan_status=$base_scan_status"
           } >> "$GITHUB_OUTPUT"
 
-          if [[ "$status" == "error" || "$status" == "scanner_error" \
-             || "$status" == "report_processing_error" ]]; then
+          if [[ "$status" != "clean" && "$status" != "findings" ]]; then
             echo "::error::OSV scan did not complete successfully (${error_type})."
             exit 1
           fi
-          echo "OSV-Scanner finished: status=${status}, findings=${findings}."
+          echo "OSV-Scanner finished: status=${status}, new findings=${new_findings}, existing findings=${existing_findings}."
 
       - name: Upload sanitized OSV scan results
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: osv-scan
-          path: |
-            ${{ runner.temp }}/osv-scan/findings.json
-            ${{ runner.temp }}/osv-scan/status.json
+          path: ${{ runner.temp }}/osv-scan
           if-no-files-found: warn
           retention-days: 7
 
@@ -1191,6 +1587,7 @@ jobs:
 
           cleanup_failed=0
           rm -rf -- "$RUNNER_TEMP/osv-raw" \
+            "$RUNNER_TEMP/osv-compare" \
             "$RUNNER_TEMP/osv-scanner" \
             || cleanup_failed=1
           rm -f -- "$RUNNER_TEMP/osv-install.log" \
