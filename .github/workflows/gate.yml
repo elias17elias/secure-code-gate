@@ -1357,6 +1357,7 @@ jobs:
           new_findings_json=null
           existing_findings_json=null
           policy_findings_count=""
+          dependency_source_disappeared=false
 
           pr_scan_status=error
           if [[ "$PR_SCAN_OUTCOME" == "success" ]] \
@@ -1506,6 +1507,24 @@ jobs:
             fi
           fi
 
+          if [[ "$EVENT_NAME" == "pull_request" ]] \
+             && [[ "$PR_SCANNER_EXIT_CODE" == "128" ]] \
+             && [[ "$BASE_SCANNER_EXIT_CODE" == "0" \
+                || "$BASE_SCANNER_EXIT_CODE" == "1" ]] \
+             && [[ "$PR_SCAN_OUTCOME" == "success" ]] \
+             && [[ "$PR_NORMALIZE_OUTCOME" == "success" ]] \
+             && [[ "$VALIDATE_PR_OUTCOME" == "success" ]] \
+             && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
+             && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
+             && [[ "$VALIDATE_BASE_REPORT_OUTCOME" == "success" ]] \
+             && [[ "$COMPARE_OUTCOME" == "success" ]] \
+             && [[ "$status" == "clean" || "$status" == "findings" ]]; then
+            status=incomplete
+            error_type=dependency_source_disappeared
+            scan_status=success
+            dependency_source_disappeared=true
+          fi
+
           if ! jq -n \
             --arg scanner "osv-scanner" \
             --arg version "$OSV_SCANNER_VERSION" \
@@ -1573,7 +1592,8 @@ jobs:
             echo "base_scan_status=$base_scan_status"
           } >> "$GITHUB_OUTPUT"
 
-          if [[ "$status" != "clean" && "$status" != "findings" ]]; then
+          if [[ "$status" != "clean" && "$status" != "findings" \
+             && "$dependency_source_disappeared" != "true" ]]; then
             echo "::error::OSV scan did not complete successfully (${error_type})."
             exit 1
           fi
