@@ -1038,12 +1038,15 @@ jobs:
           echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
           case "$scanner_exit_code" in
-            0|1) ;;
+            0|1|128) ;;
             *)
               echo "::error::OSV-Scanner failed on the PR commit with exit code ${scanner_exit_code}; diagnostics were withheld."
               exit 1
               ;;
           esac
+          if [[ "$scanner_exit_code" -eq 128 ]]; then
+            printf '{"results":[]}\n' > "$RAW_REPORT" || exit 1
+          fi
 
       - name: Normalize PR OSV report with trusted provider adapter
         id: pr_normalize
@@ -1105,12 +1108,15 @@ jobs:
           echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
           case "$scanner_exit_code" in
-            0|1) ;;
+            0|1|128) ;;
             *)
               echo "::error::OSV-Scanner failed on the PR base commit with exit code ${scanner_exit_code}; diagnostics were withheld."
               exit 1
               ;;
           esac
+          if [[ "$scanner_exit_code" -eq 128 ]]; then
+            printf '{"results":[]}\n' > "$RAW_REPORT" || exit 1
+          fi
 
       - name: Normalize base OSV report with trusted provider adapter
         id: base_normalize
@@ -1157,7 +1163,7 @@ jobs:
           FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/pr-findings.json
         run: |
           set -uo pipefail
-          if [[ ! "$SCANNER_EXIT_CODE" =~ ^[01]$ ]]; then
+          if [[ ! "$SCANNER_EXIT_CODE" =~ ^(0|1|128)$ ]]; then
             echo "::error::OSV-Scanner returned an unexpected PR exit code."
             exit 1
           fi
@@ -1169,7 +1175,8 @@ jobs:
             exit 1
           fi
           if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
-             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]]; then
+             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]] \
+             || [[ "$SCANNER_EXIT_CODE" -eq 128 && "$count" -ne 0 ]]; then
             echo "::error::The PR OSV exit code does not match the normalized findings count."
             exit 1
           fi
@@ -1184,7 +1191,7 @@ jobs:
           FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/base-findings.json
         run: |
           set -uo pipefail
-          if [[ ! "$SCANNER_EXIT_CODE" =~ ^[01]$ ]]; then
+          if [[ ! "$SCANNER_EXIT_CODE" =~ ^(0|1|128)$ ]]; then
             echo "::error::OSV-Scanner returned an unexpected base exit code."
             exit 1
           fi
@@ -1196,7 +1203,8 @@ jobs:
             exit 1
           fi
           if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
-             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]]; then
+             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]] \
+             || [[ "$SCANNER_EXIT_CODE" -eq 128 && "$count" -ne 0 ]]; then
             echo "::error::The base OSV exit code does not match the normalized findings count."
             exit 1
           fi

@@ -6,14 +6,18 @@ import { SemgrepReportValidationError } from "./semgrep/process-report.js";
 import { SemgrepScanError, runSemgrepScan } from "./semgrep/scan.js";
 import { OSVReportValidationError } from "./osv/process-report.js";
 import { OSVScanError, runOSVScan } from "./osv/scan.js";
+import { HadolintReportValidationError } from "./hadolint/process-report.js";
+import { HadolintScanError, runHadolintScan } from "./hadolint/scan.js";
 
 export function createProgram({
   scanDependencies,
   semgrepScanDependencies,
   osvScanDependencies,
+  hadolintScanDependencies,
   gitleaksScan = runGitleaksScan,
   semgrepScan = runSemgrepScan,
   osvScan = runOSVScan,
+  hadolintScan = runHadolintScan,
   stdout = process.stdout,
   stderr = process.stderr,
   setExitCode = (code) => {
@@ -34,7 +38,7 @@ export function createProgram({
   program
     .command("scan")
     .description(
-      "Scan a directory for security issues with Gitleaks, Semgrep, and OSV-Scanner",
+      "Scan a directory for security issues with Gitleaks, Semgrep, OSV-Scanner, and Hadolint",
     )
     .option("--source <path>", "Directory to scan (defaults to the current directory)")
     .action(async ({ source }) => {
@@ -43,6 +47,7 @@ export function createProgram({
           Promise.resolve().then(() => gitleaksScan(source, scanDependencies)),
           Promise.resolve().then(() => semgrepScan(source, semgrepScanDependencies)),
           Promise.resolve().then(() => osvScan(source, osvScanDependencies)),
+          Promise.resolve().then(() => hadolintScan(source, hadolintScanDependencies)),
         ]);
         const failedScan = scanResults.find(
           (result) => result.status === "rejected",
@@ -51,14 +56,16 @@ export function createProgram({
           throw failedScan.reason;
         }
 
-        const [gitleaksResult, semgrepResult, osvResult] = scanResults;
+        const [gitleaksResult, semgrepResult, osvResult, hadolintResult] = scanResults;
         const gitleaksFindings = gitleaksResult.value;
         const semgrepFindings = semgrepResult.value;
         const osvFindings = osvResult.value;
+        const hadolintFindings = hadolintResult.value;
         const allFindings = [
           ...gitleaksFindings,
           ...semgrepFindings,
           ...osvFindings,
+          ...hadolintFindings,
         ];
         stdout.write(`${JSON.stringify(allFindings, null, 2)}\n`);
         setExitCode(allFindings.length === 0 ? 0 : 2);
@@ -70,6 +77,8 @@ export function createProgram({
           SemgrepReportValidationError,
           OSVScanError,
           OSVReportValidationError,
+          HadolintScanError,
+          HadolintReportValidationError,
         ];
         const message = scannerErrors.some(
           (ErrorType) => error instanceof ErrorType,

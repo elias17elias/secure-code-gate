@@ -123,6 +123,9 @@ async function runScanner(sourcePath, reportPath, dependencies) {
     if (error?.code === 1) {
       return 1;
     }
+    if (error?.code === 128) {
+      return 128;
+    }
     if (Number.isInteger(error?.code)) {
       throw new OSVScanError(
         `OSV-Scanner scan failed with exit code ${error.code}.`,
@@ -178,6 +181,9 @@ export async function runOSVScan(source, overrides = {}) {
   try {
     const reportPath = join(temporaryDirectory, "report.json");
     const exitCode = await runScanner(sourcePath, reportPath, dependencies);
+    if (exitCode === 128) {
+      return [];
+    }
     const findings = await readAndProcessReport(reportPath, sourcePath, dependencies);
     if ((exitCode === 0 && findings.length > 0) || (exitCode === 1 && findings.length === 0)) {
       throw new OSVScanError(

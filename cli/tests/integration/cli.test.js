@@ -5,6 +5,7 @@ import { createProgram } from "../../src/cli.js";
 import { GitleaksScanError } from "../../src/gitleaks/scan.js";
 import { SemgrepScanError } from "../../src/semgrep/scan.js";
 import { OSVScanError } from "../../src/osv/scan.js";
+import { HadolintScanError } from "../../src/hadolint/scan.js";
 
 const gitleaksFinding = {
   tool: "gitleaks",
@@ -53,10 +54,23 @@ const osvFinding = {
   },
 };
 
+const hadolintFinding = {
+  tool: "hadolint",
+  ruleId: "DL3006",
+  severity: "medium",
+  originalSeverity: "warning",
+  title: "DL3006",
+  message: "Always tag the version of an image explicitly.",
+  file: "containers/Dockerfile",
+  line: 4,
+  metadata: { column: 1 },
+};
+
 async function runCli({
   gitleaksScan = async () => [],
   semgrepScan = async () => [],
   osvScan = async () => [],
+  hadolintScan = async () => [],
   source = "./source",
 } = {}) {
   let output = "";
@@ -66,6 +80,7 @@ async function runCli({
     gitleaksScan,
     semgrepScan,
     osvScan,
+    hadolintScan,
     stdout: { write: (text) => (output += text) },
     stderr: { write: (text) => (errorOutput += text) },
     setExitCode: (code) => {
@@ -97,6 +112,10 @@ test("returns an empty array and exit code 0 when all scanners are clean", async
       calls.push(["osv", source]);
       return [];
     },
+    hadolintScan: async (source) => {
+      calls.push(["hadolint", source]);
+      return [];
+    },
   });
 
   assert.deepEqual(result.findings, []);
@@ -105,12 +124,14 @@ test("returns an empty array and exit code 0 when all scanners are clean", async
     ["gitleaks", "./source"],
     ["semgrep", "./source"],
     ["osv", "./source"],
+    ["hadolint", "./source"],
   ]);
 });
 
 test("starts all scans before waiting for any result", async () => {
   let semgrepStarted = false;
   let osvStarted = false;
+  let hadolintStarted = false;
   const result = await runCli({
     gitleaksScan: async () => {
       await Promise.resolve();
@@ -126,14 +147,20 @@ test("starts all scans before waiting for any result", async () => {
       osvStarted = true;
       return [osvFinding];
     },
+    hadolintScan: async () => {
+      hadolintStarted = true;
+      return [hadolintFinding];
+    },
   });
 
   assert.deepEqual(result.findings, [
     gitleaksFinding,
     semgrepFinding,
     osvFinding,
+    hadolintFinding,
   ]);
   assert.equal(result.exitCode, 2);
+  assert.equal(hadolintStarted, true);
 });
 
 test("returns exit code 2 for Gitleaks-only findings", async () => {
@@ -160,17 +187,26 @@ test("returns exit code 2 for OSV-only findings with a null line", async () => {
   assert.equal(result.exitCode, 2);
 });
 
-test("concatenates findings in Gitleaks, Semgrep, OSV order without reshaping", async () => {
+test("returns exit code 2 for Hadolint-only findings", async () => {
+  const result = await runCli({ hadolintScan: async () => [hadolintFinding] });
+
+  assert.deepEqual(result.findings, [hadolintFinding]);
+  assert.equal(result.exitCode, 2);
+});
+
+test("concatenates findings in scanner order without reshaping", async () => {
   const result = await runCli({
     gitleaksScan: async () => [gitleaksFinding],
     semgrepScan: async () => [semgrepFinding],
     osvScan: async () => [osvFinding],
+    hadolintScan: async () => [hadolintFinding],
   });
 
   assert.deepEqual(result.findings, [
     gitleaksFinding,
     semgrepFinding,
     osvFinding,
+    hadolintFinding,
   ]);
   assert.equal(result.exitCode, 2);
   for (const finding of result.findings) {
@@ -238,6 +274,19 @@ test("fails and emits no partial findings when OSV-Scanner fails", async () => {
   assert.equal(result.output, "");
   assert.equal(result.exitCode, 1);
   assert.match(result.errorOutput, /OSV-Scanner failed safely/);
+});
+
+test("fails and emits no partial findings when Hadolint fails", async () => {
+  const result = await runCli({
+    gitleaksScan: async () => [gitleaksFinding],
+    hadolintScan: async () => {
+      throw new HadolintScanError("Hadolint failed safely.");
+    },
+  });
+
+  assert.equal(result.output, "");
+  assert.equal(result.exitCode, 1);
+  assert.match(result.errorOutput, /Hadolint failed safely/);
 });
 
 test("returns an error without partial findings when all scanners fail", async () => {
