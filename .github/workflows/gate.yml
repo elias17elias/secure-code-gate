@@ -2072,9 +2072,241 @@ jobs:
             exit 1
           fi
 
+
   gate:
     name: Secure Code Gate
     runs-on: ubuntu-latest
+    needs:
+      - secrets
+      - sast
+      - osv
+      - hadolint
+    if: always()
+    permissions: {}
+
     steps:
-      - name: Verify reusable workflow entry point
-        run: echo "Reusable Secure Code Gate workflow is available"
+      - name: Prepare aggregation directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate-artifacts"/{secrets,sast,osv,hadolint}
+          mkdir -p "$RUNNER_TEMP/gate-output"
+
+      - name: Download Gitleaks artifact
+        id: download_secrets
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: secrets-scan
+          path: ${{ runner.temp }}/gate-artifacts/secrets
+
+      - name: Download Semgrep artifact
+        id: download_sast
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: sast-scan
+          path: ${{ runner.temp }}/gate-artifacts/sast
+
+      - name: Download OSV artifact
+        id: download_osv
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: osv-scan
+          path: ${{ runner.temp }}/gate-artifacts/osv
+
+      - name: Download Hadolint artifact
+        id: download_hadolint
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hadolint-scan
+          path: ${{ runner.temp }}/gate-artifacts/hadolint
+
+
+      - name: Aggregate scanner reports
+        id: aggregate
+        if: always()
+        env:
+          SECRETS_DOWNLOAD: ${{ steps.download_secrets.outcome }}
+          SAST_DOWNLOAD: ${{ steps.download_sast.outcome }}
+          OSV_DOWNLOAD: ${{ steps.download_osv.outcome }}
+          HADOLINT_DOWNLOAD: ${{ steps.download_hadolint.outcome }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          input="$RUNNER_TEMP/gate-artifacts"
+          output="$RUNNER_TEMP/gate-output"
+
+          mkdir -p "$output"
+
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          # All scanner artifacts are required.
+          for result in \
+            "$SECRETS_DOWNLOAD" \
+            "$SAST_DOWNLOAD" \
+            "$OSV_DOWNLOAD" \
+            "$HADOLINT_DOWNLOAD"; do
+            [[ "$result" == "success" ]] \
+              || die "A required scanner artifact could not be downloaded."
+          done
+
+          # Every scanner status file is required.
+          required_status_files=(
+            "$input/secrets/status.json"
+            "$input/sast/status.json"
+            "$input/osv/status.json"
+            "$input/hadolint/status.json"
+          )
+
+          for file in "${required_status_files[@]}"; do
+            [[ -f "$file" && ! -L "$file" ]] \
+              || die "A required scanner status file is missing."
+          done
+
+          # Load findings only from scanners that completed successfully.
+          # Failed or incomplete scanners contribute an empty array.
+          load_findings() {
+            local status_file="$1"
+            local findings_file="$2"
+            local output_file="$3"
+            local status
+
+            status=$(jq -er '.status | strings | select(length > 0)' "$status_file") \
+              || die "Could not read a valid scanner status."
+
+            case "$status" in
+              clean|findings)
+                [[ -f "$findings_file" && ! -L "$findings_file" ]] \
+                  || die "A successful scanner is missing its findings file."
+
+                jq -e 'type == "array"' "$findings_file" > /dev/null \
+                  || die "A scanner findings file is not a JSON array."
+
+                cp "$findings_file" "$output_file"
+                ;;
+
+              *)
+                echo "Scanner status: $status. Using an empty findings array."
+                echo '[]' > "$output_file"
+                ;;
+            esac
+          }
+
+          load_findings \
+            "$input/secrets/status.json" \
+            "$input/secrets/findings.json" \
+            "$RUNNER_TEMP/gitleaks-findings.json"
+
+          load_findings \
+            "$input/sast/status.json" \
+            "$input/sast/findings.json" \
+            "$RUNNER_TEMP/semgrep-findings.json"
+
+          load_findings \
+            "$input/osv/status.json" \
+            "$input/osv/new-findings.json" \
+            "$RUNNER_TEMP/osv-findings.json"
+
+          load_findings \
+            "$input/hadolint/status.json" \
+            "$input/hadolint/findings.json" \
+            "$RUNNER_TEMP/hadolint-findings.json"
+
+          # Concatenate normalized findings arrays.
+          if ! jq -s 'add' \
+            "$RUNNER_TEMP/gitleaks-findings.json" \
+            "$RUNNER_TEMP/semgrep-findings.json" \
+            "$RUNNER_TEMP/osv-findings.json" \
+            "$RUNNER_TEMP/hadolint-findings.json" \
+            > "$output/findings.json.tmp"; then
+            die "Could not aggregate scanner findings."
+          fi
+
+          mv "$output/findings.json.tmp" "$output/findings.json"
+
+          # Calculate summary from the unified findings array.
+          if ! jq '
+            {
+              total_findings: length,
+              by_severity: {
+                critical: ([.[] | select(.severity == "critical")] | length),
+                high: ([.[] | select(.severity == "high")] | length),
+                medium: ([.[] | select(.severity == "medium")] | length),
+                low: ([.[] | select(.severity == "low")] | length)
+              },
+              by_scanner: {
+                gitleaks: ([.[] | select(.tool == "gitleaks")] | length),
+                semgrep: ([.[] | select(.tool == "semgrep")] | length),
+                "osv-scanner": ([.[] | select(.tool == "osv-scanner")] | length),
+                hadolint: ([.[] | select(.tool == "hadolint")] | length)
+              }
+            }
+          ' "$output/findings.json" > "$output/summary.json"; then
+            die "Could not calculate the unified findings summary."
+          fi
+
+          generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # Preserve the complete original scanner status objects.
+          if ! jq -n \
+            --arg schema_version "1.0" \
+            --arg repository "$REPOSITORY" \
+            --arg event "$EVENT_NAME" \
+            --arg commit "$COMMIT_SHA" \
+            --arg base_commit "$BASE_COMMIT" \
+            --arg generated_at "$generated_at" \
+            --slurpfile gitleaks "$input/secrets/status.json" \
+            --slurpfile semgrep "$input/sast/status.json" \
+            --slurpfile osv "$input/osv/status.json" \
+            --slurpfile hadolint "$input/hadolint/status.json" \
+            --slurpfile summary "$output/summary.json" \
+            '{
+              schema_version: $schema_version,
+              metadata: {
+                repository: $repository,
+                event: $event,
+                commit: $commit,
+                base_commit: (
+                  if $base_commit == "" then null else $base_commit end
+                ),
+                generated_at: $generated_at
+              },
+              scanners: {
+                gitleaks: $gitleaks[0],
+                semgrep: $semgrep[0],
+                "osv-scanner": $osv[0],
+                hadolint: $hadolint[0]
+              },
+              summary: $summary[0]
+            }' > "$output/aggregation.json.tmp"; then
+            die "Could not generate the intermediate aggregation report."
+          fi
+
+          mv "$output/aggregation.json.tmp" "$output/aggregation.json"
+
+          echo "Aggregation completed successfully."
+          echo "Total findings: $(jq '.total_findings' "$output/summary.json")"
+
+      - name: Upload aggregation results
+        if: always() && steps.aggregate.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: gate-aggregation
+          path: |
+            ${{ runner.temp }}/gate-output/findings.json
+            ${{ runner.temp }}/gate-output/aggregation.json
+          if-no-files-found: error
+          retention-days: 7
