@@ -1,0 +1,104 @@
+
+name: Unsafe Expression Interpolation Tests
+
+on:
+  push:
+
+jobs:
+  unsafe:
+    runs-on: ubuntu-latest
+    steps:
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.issue.title }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.pull_request.body }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.comment.body }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.review.body }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.head_ref }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: |
+          echo "PR title: ${{ github.event.pull_request.title }}"
+          echo "PR body: ${{ github.event.pull_request.body }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.head_commit.message }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.workflow_run.head_branch }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.pull_request.head.ref }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.review_comment.body }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.commits[0].message }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.discussion.title }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.discussion.body }}"
+
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.pages[0].page_name }}"
+
+      # Multiline literal block
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: |
+          echo "Title: ${{ github.event.issue.title }}"
+          echo "Body: ${{ github.event.issue.body }}"
+
+      # Folded block
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: >
+          echo "PR title: ${{ github.event.pull_request.title }}"
+
+      # Multiple expressions in one command
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.event.issue.title }} - ${{ github.event.comment.body }}"
+
+      # Expression at the beginning
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: ${{ github.event.issue.title }}
+
+      # Expression at the end
+      # ruleid: config.github-actions.unsafe-expression-interpolation
+      - run: 'echo "Issue: ${{ github.event.issue.title }}"'
+
+  safer:
+    runs-on: ubuntu-latest
+    steps:
+      # Untrusted data assigned through env
+      # ok: config.github-actions.unsafe-expression-interpolation
+      - env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        run: echo "$ISSUE_TITLE"
+
+      # Trusted context
+      # ok: config.github-actions.unsafe-expression-interpolation
+      - run: echo "${{ github.repository }}"
+
+      # No expression
+      # ok: config.github-actions.unsafe-expression-interpolation
+      - run: echo "Build started"
+
+      # Untrusted data in action input
+      # ok: config.github-actions.unsafe-expression-interpolation
+      - uses: actions/example@v1
+        with:
+          title: ${{ github.event.issue.title }}
+
+      # Untrusted data in condition
+      # ok: config.github-actions.unsafe-expression-interpolation
+      - if: github.event.issue.title != ''
+        run: echo "Issue exists"

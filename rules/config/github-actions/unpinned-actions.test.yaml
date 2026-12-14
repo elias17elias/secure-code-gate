@@ -1,0 +1,44 @@
+
+name: Unpinned Actions Rule Tests
+
+on:
+  push:
+
+jobs:
+  unpinned-step:
+    runs-on: ubuntu-latest
+    steps:
+      # ruleid: config.github-actions.unpinned-actions
+      - uses: actions/checkout@v4
+
+      # ruleid: config.github-actions.unpinned-actions
+      - uses: actions/setup-node@main
+
+      # ruleid: config.github-actions.unpinned-actions
+      - uses: owner/repo@v2
+
+  pinned-step:
+    runs-on: ubuntu-latest
+    steps:
+      # ok: config.github-actions.unpinned-actions
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      # ok: config.github-actions.unpinned-actions
+      - uses: actions/checkout@D23441a48e516b6c34aea4fa41551a30e30af803
+      # ruleid: config.github-actions.unpinned-actions
+      - uses: actions/checkout@D23441a48e516b6c34aea4fa41551a30e30af80
+      # ruleid: config.github-actions.unpinned-actions
+      - uses: actions/checkout@D23441a48e516b6c34aea4fa41551a30e30af8031
+
+      # ok: config.github-actions.unpinned-actions
+      - uses: ./.github/actions/test
+
+      # ok: config.github-actions.unpinned-actions
+      - uses: docker://alpine:3.20
+
+  unpinned-reusable-workflow:
+  # ruleid: config.github-actions.unpinned-actions
+    uses: owner/repo/.github/workflows/build.yml@v1
+
+  pinned-reusable-workflow:
+  # ok: config.github-actions.unpinned-actions
+    uses: owner/repo/.github/workflows/build.yml@d23441a48e516b6c34aea4fa41551a30e30af803

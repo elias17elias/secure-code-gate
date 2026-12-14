@@ -1,0 +1,70 @@
+
+services:
+  # Positive: short syntax
+  vulnerable-short:
+    image: docker:latest
+      # ruleid: config.docker-compose.docker-socket-exposure
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  # Positive: short syntax with read-only flag
+  vulnerable-short-readonly:
+    image: docker:latest
+      # ruleid: config.docker-compose.docker-socket-exposure
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  # Positive: socket mounted at a different container path
+  vulnerable-short-different-target:
+    image: docker:latest
+      # ruleid: config.docker-compose.docker-socket-exposure
+    volumes:
+      - /var/run/docker.sock:/host-docker
+
+  # Positive: long syntax, type before source
+  vulnerable-long:
+    image: docker:latest
+      # ruleid: config.docker-compose.docker-socket-exposure
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+
+  # Positive: long syntax, source before type
+  vulnerable-long-reordered:
+    image: docker:latest
+      # ruleid: config.docker-compose.docker-socket-exposure
+    volumes:
+      - source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        type: bind
+
+  # Negative: ordinary short volume
+  safe-volume:
+    image: nginx:latest
+      # ok: config.docker-compose.docker-socket-exposure
+    volumes:
+      - ./data:/data
+
+  # Negative: ordinary named volume
+  safe-named-volume:
+    image: nginx:latest
+      # ok: config.docker-compose.docker-socket-exposure
+    volumes:
+      - app-data:/data
+
+  # Negative: ordinary long bind mount
+  safe-bind:
+    image: nginx:latest
+      # ok: config.docker-compose.docker-socket-exposure
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+
+  # Negative: similar but different host path
+  safe-similar-path:
+    image: nginx:latest
+      # ok: config.docker-compose.docker-socket-exposure
+    volumes:
+      - /var/run/docker.sock-backup:/data

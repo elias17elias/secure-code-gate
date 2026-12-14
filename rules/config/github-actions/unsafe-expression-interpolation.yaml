@@ -1,0 +1,26 @@
+
+rules:
+  - id: config.github-actions.unsafe-expression-interpolation
+    languages:
+      - yaml
+    severity: ERROR
+    message: >-
+      Untrusted GitHub Actions context data is interpolated directly
+      into a shell script. Pass the value through an environment
+      variable instead.
+    metadata:
+      category: security
+      technology:
+        - github-actions
+      confidence: HIGH
+      cwe: "CWE-78"
+    paths:
+      include:
+        - .github/workflows/**
+    patterns:
+      - pattern: |
+          run: $VALUE
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: '(?s).*github\.(?:head_ref|event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.ref)|comment\.body|review\.body|review_comment\.body|head_commit\.message|commits(?:\.[^}\s]+|\[[0-9]+\])\.message|discussion\.(?:title|body)|pages(?:\.[^}\s]+|\[[0-9]+\])\.page_name|workflow_run\.head_branch)).*'
+

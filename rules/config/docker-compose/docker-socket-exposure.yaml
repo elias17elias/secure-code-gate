@@ -1,0 +1,62 @@
+
+rules:
+  - id: config.docker-compose.docker-socket-exposure
+    languages:
+      - yaml
+    severity: ERROR
+    message: >-
+      Docker socket is mounted into a container. Access to the Docker
+      socket can grant control over the host Docker daemon and potentially
+      lead to host compromise. Avoid mounting the Docker socket unless
+      absolutely necessary.
+    paths:
+      include:
+        - "**/docker-compose.yml"
+        - "**/docker-compose.yaml"
+        - "**/docker-compose.*.yml"
+        - "**/docker-compose.*.yaml"
+        - "**/compose.yml"
+        - "**/compose.yaml"
+        - "**/compose.*.yml"
+        - "**/compose.*.yaml"  
+    metadata:
+      category: security
+      technology:
+        - docker-compose
+      confidence: HIGH
+      cwe: "CWE-250"
+    pattern-either:
+      # Short syntax: /var/run/docker.sock:/container/path
+      - patterns:
+          - pattern: |
+              volumes:
+                ...
+                - $VOLUME
+                ...
+          - metavariable-regex:
+              metavariable: $VOLUME
+              regex: '^["'']?/var/run/docker\.sock(?::[^"'']*)?["'']?$'
+
+      # Long syntax: type before source
+      - patterns:
+          - pattern: |
+              volumes:
+                ...
+                - type: bind
+                  source: $SOURCE
+                  ...
+          - metavariable-regex:
+              metavariable: $SOURCE
+              regex: '^["'']?/var/run/docker\.sock["'']?$'
+
+      # Long syntax: source before type
+      - patterns:
+          - pattern: |
+              volumes:
+                ...
+                - source: $SOURCE
+                  type: bind
+                  ...
+          - metavariable-regex:
+              metavariable: $SOURCE
+              regex: '^["'']?/var/run/docker\.sock["'']?$'
