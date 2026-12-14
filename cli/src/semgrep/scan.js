@@ -104,6 +104,7 @@ async function runScanner(sourcePath, rulesDirectory, reportPath, dependencies) 
         "scan",
         "--config",
         rulesDirectory,
+        "--no-rewrite-rule-ids",
         "--json",
         "--output",
         reportPath,
