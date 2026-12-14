@@ -439,9 +439,12 @@ jobs:
             javascript.security.insecure-cors \
             javascript.security.insecure-random-token \
             javascript.security.sql-injection \
+            config.github-actions.unpinned-actions \
+            config.github-actions.unsafe-expression-interpolation \
+            config.docker-compose.docker-socket-exposure \
             | sort)
           if [[ "$actual_rule_ids" != "$expected_rule_ids" ]]; then
-            die "The provider rule set does not contain exactly the eight expected Semgrep rule IDs."
+            die "The provider rule set does not contain exactly the eleven expected Semgrep rule IDs."
           fi
 
       - name: Prepare SAST artifact directory
@@ -560,6 +563,7 @@ jobs:
             --x-semgrepignore-filename "$ignore_filename" \
             --no-git-ignore \
             --disable-nosem \
+            --no-rewrite-rule-ids \
             --strict \
             --json \
             --output "$RAW_REPORT" \
