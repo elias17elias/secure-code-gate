@@ -2300,14 +2300,231 @@ jobs:
 
           echo "Aggregation completed successfully."
           echo "Total findings: $(jq '.total_findings' "$output/summary.json")"
-
-      - name: Upload aggregation results
+      - name: Evaluate security policy
+        id: policy
         if: always() && steps.aggregate.outcome == 'success'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          AGGREGATION_FILE: ${{ runner.temp }}/gate-output/aggregation.json
+          POLICY_FILE: ${{ runner.temp }}/gate-output/policy.json
+        run: |
+          set -euo pipefail
+
+          jq -n \
+            --slurpfile input "$AGGREGATION_FILE" \
+            --arg event "$EVENT_NAME" \
+            '
+            $input[0] as $report
+            | {
+                critical: 0,
+                high: 0,
+                medium: 5,
+                low: 10,
+                unknown: 0
+              } as $thresholds
+
+            | ($report.scanners["osv-scanner"] // {}) as $osv
+
+            | (
+                if $event == "pull_request" then
+                  (
+                    ($osv.status == "clean" or $osv.status == "findings")
+                    and $osv.scan_status == "success"
+                    and $osv.comparison_status == "success"
+                    and (
+                      (
+                        ($osv.exit_code == 0 or $osv.exit_code == 1)
+                        and
+                        (
+                          $osv.base_exit_code == 0
+                          or $osv.base_exit_code == 1
+                          or $osv.base_exit_code == 128
+                        )
+                      )
+                      or
+                      (
+                        $osv.exit_code == 128
+                        and $osv.base_exit_code == 128
+                      )
+                    )
+                  )
+                else
+                  (
+                    ($osv.status == "clean" or $osv.status == "findings")
+                    and $osv.scan_status == "success"
+                    and $osv.comparison_status == "not_applicable"
+                    and (
+                      $osv.exit_code == 0
+                      or $osv.exit_code == 1
+                      or $osv.exit_code == 128
+                    )
+                  )
+                end
+              ) as $osv_valid
+
+            | (
+                [
+                  (
+                    ["critical", "high", "medium", "low", "unknown"][]
+                    as $severity
+                    | ($report.summary.by_severity[$severity] // 0) as $actual
+                    | $thresholds[$severity] as $maximum
+                    | select($actual > $maximum)
+                    | {
+                        code: "severity_threshold_exceeded",
+                        severity: $severity,
+                        actual: $actual,
+                        maximum: $maximum,
+                        message: (
+                          $severity
+                          + " findings: "
+                          + ($actual | tostring)
+                          + " exceeds the allowed maximum of "
+                          + ($maximum | tostring)
+                        )
+                      }
+                  ),
+
+                  (
+                    ["gitleaks", "semgrep", "hadolint"][]
+                    as $scanner
+                    | ($report.scanners[$scanner].status // "missing") as $status
+                    | select(
+                        $status != "clean"
+                        and $status != "findings"
+                      )
+                    | {
+                        code: "scanner_status_invalid",
+                        scanner: $scanner,
+                        status: $status,
+                        message: (
+                          $scanner
+                          + " has an unacceptable status: "
+                          + $status
+                        )
+                      }
+                  ),
+
+                  (
+                    select($osv_valid == false)
+                    | {
+                        code: "osv_status_invalid",
+                        scanner: "osv-scanner",
+                        status: ($osv.status // "missing"),
+                        scan_status: ($osv.scan_status // "missing"),
+                        comparison_status: ($osv.comparison_status // "missing"),
+                        exit_code: ($osv.exit_code // null),
+                        base_exit_code: ($osv.base_exit_code // null),
+                        message: (
+                          if $event == "pull_request"
+                             and $osv.exit_code == 128
+                             and (
+                               $osv.base_exit_code == 0
+                               or $osv.base_exit_code == 1
+                             )
+                          then
+                            "OSV dependency source disappeared from the pull request."
+                          else
+                            "OSV scan or comparison did not complete successfully."
+                          end
+                        )
+                      }
+                  )
+                ]
+              ) as $violations
+
+            | {
+                decision: (
+                  if ($violations | length) == 0
+                  then "PASS"
+                  else "BLOCK"
+                  end
+                ),
+                thresholds: $thresholds,
+                violations: $violations
+              }
+            ' > "$POLICY_FILE"
+
+          echo "Policy evaluation:"
+          jq . "$POLICY_FILE"
+      - name: Create final status report
+        id: final_status
+        if: always() && steps.aggregate.outcome == 'success' && steps.policy.outcome == 'success'
+        shell: bash
+        env:
+          AGGREGATION_FILE: ${{ runner.temp }}/gate-output/aggregation.json
+          POLICY_FILE: ${{ runner.temp }}/gate-output/policy.json
+          STATUS_FILE: ${{ runner.temp }}/gate-output/status.json
+        run: |
+          set -euo pipefail
+
+          jq --slurpfile policy "$POLICY_FILE" \
+            '. + {policy: $policy[0]}' \
+            "$AGGREGATION_FILE" > "$STATUS_FILE.tmp"
+
+          mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+
+          echo "Final status report:"
+          jq . "$STATUS_FILE"       
+      - name: Upload aggregation results
+        id: upload
+        if: always() && steps.aggregate.outcome == 'success' && steps.final_status.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
           name: gate-aggregation
           path: |
             ${{ runner.temp }}/gate-output/findings.json
             ${{ runner.temp }}/gate-output/aggregation.json
+            ${{ runner.temp }}/gate-output/status.json
           if-no-files-found: error
           retention-days: 7
+      - name: Enforce policy decision
+        if: always()
+        shell: bash
+        env:
+          AGGREGATE_OUTCOME: ${{ steps.aggregate.outcome }}
+          POLICY_OUTCOME: ${{ steps.policy.outcome }}
+          FINAL_STATUS_OUTCOME: ${{ steps.final_status.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          STATUS_FILE: ${{ runner.temp }}/gate-output/status.json
+        run: |
+          set -euo pipefail
+
+          if [[ "$AGGREGATE_OUTCOME" != "success" ]]; then
+            echo "::error::Aggregation failed."
+            exit 1
+          fi
+
+          if [[ "$POLICY_OUTCOME" != "success" ]]; then
+            echo "::error::Policy evaluation failed."
+            exit 1
+          fi
+
+          if [[ "$FINAL_STATUS_OUTCOME" != "success" ]]; then
+            echo "::error::Final status report generation failed."
+            exit 1
+          fi
+
+          if [[ "$UPLOAD_OUTCOME" != "success" ]]; then
+            echo "::error::Report artifact upload failed."
+            exit 1
+          fi
+
+          DECISION=$(jq -r '.policy.decision // empty' "$STATUS_FILE")
+
+          case "$DECISION" in
+            PASS)
+              echo "Security policy passed."
+              exit 0
+              ;;
+            BLOCK)
+              echo "::error::Security policy blocked this run."
+              jq '.policy.violations' "$STATUS_FILE"
+              exit 1
+              ;;
+            *)
+              echo "::error::Missing or invalid policy decision: '$DECISION'."
+              exit 1
+              ;;
+          esac
