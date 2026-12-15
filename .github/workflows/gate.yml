@@ -2536,7 +2536,7 @@ jobs:
                                or $osv.base_exit_code == 1
                              )
                           then
-                            "OSV dependency source disappeared from the pull request."
+                            "OSV dependency source disappeared from the comparison target."
                           else
                             "OSV scan or comparison did not complete successfully."
                           end
