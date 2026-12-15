@@ -2245,7 +2245,8 @@ jobs:
                 critical: ([.[] | select(.severity == "critical")] | length),
                 high: ([.[] | select(.severity == "high")] | length),
                 medium: ([.[] | select(.severity == "medium")] | length),
-                low: ([.[] | select(.severity == "low")] | length)
+                low: ([.[] | select(.severity == "low")] | length),
+                unknown: ([.[] | select(.severity == "unknown")] | length)
               },
               by_scanner: {
                 gitleaks: ([.[] | select(.tool == "gitleaks")] | length),
