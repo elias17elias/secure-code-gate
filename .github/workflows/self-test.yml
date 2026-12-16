@@ -10,4 +10,5 @@ jobs:
     name: Call reusable security gate
     permissions:
       contents: read
+      pull-requests: write
     uses: ./.github/workflows/gate.yml
