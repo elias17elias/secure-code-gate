@@ -1618,6 +1618,7 @@ jobs:
              && [[ "$COMPARE_OUTCOME" == "success" ]] \
              && [[ "$status" == "clean" || "$status" == "findings" ]]; then
             status=incomplete
+            scan_status=error
             error_type=dependency_source_disappeared
             dependency_source_disappeared=true
           fi
@@ -2251,7 +2252,6 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           COMMIT_SHA: ${{ github.sha }}
-          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
 
@@ -2379,7 +2379,6 @@ jobs:
             --arg repository "$REPOSITORY" \
             --arg event "$EVENT_NAME" \
             --arg commit "$COMMIT_SHA" \
-            --arg base_commit "$BASE_COMMIT" \
             --arg generated_at "$generated_at" \
             --slurpfile gitleaks "$input/secrets/status.json" \
             --slurpfile semgrep "$input/sast/status.json" \
@@ -2392,9 +2391,8 @@ jobs:
                 repository: $repository,
                 event: $event,
                 commit: $commit,
-                base_commit: (
-                  if $base_commit == "" then null else $base_commit end
-                ),
+                base_commit: ($osv[0].base_commit // null),
+
                 generated_at: $generated_at
               },
               scanners: {
