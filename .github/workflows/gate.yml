@@ -1634,7 +1634,7 @@ jobs:
             --arg status "$status" \
             --arg scan_status "$scan_status" \
             --arg comparison_status "$comparison_status" \
-            --arg c_scan_status "$head_scan_status" \
+            --arg current_scan_status "$head_scan_status" \
             --arg base_scan_status "$base_scan_status" \
             --arg error_type "$error_type" \
             --argjson comparison_applicable "$comparison_applicable" \
