@@ -1782,8 +1782,8 @@ jobs:
         id: provider
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: ${{ steps.provider_identity.outputs.repository }}
-          ref: ${{ steps.provider_identity.outputs.sha }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .gate-provider
           fetch-depth: 1
           persist-credentials: false
