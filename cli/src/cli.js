@@ -67,7 +67,22 @@ export function createProgram({
           ...osvFindings,
           ...hadolintFindings,
         ];
-        stdout.write(`${JSON.stringify(allFindings, null, 2)}\n`);
+        const SEVERITY_ORDER = {
+          critical: 0,
+          high: 1,
+          medium: 2,
+          low: 3,
+          info: 4,
+          unknown: 5,
+        };
+
+        const sortedFindings = [...allFindings].sort((a, b) => {
+          const severityA = SEVERITY_ORDER[a.severity] ?? 5;
+          const severityB = SEVERITY_ORDER[b.severity] ?? 5;
+
+          return severityA - severityB;
+        });
+        stdout.write(`${JSON.stringify(sortedFindings, null, 2)}\n`);
         setExitCode(allFindings.length === 0 ? 0 : 2);
       } catch (error) {
         const scannerErrors = [

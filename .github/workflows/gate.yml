@@ -1742,6 +1742,7 @@ jobs:
             echo "::error::Could not remove all OSV temporary files."
             exit 1
           fi
+
   hadolint:
     name: Hadolint
     runs-on: ubuntu-latest
@@ -1782,8 +1783,8 @@ jobs:
         id: provider
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
+          repository: ${{ steps.provider_identity.outputs.repository }}
+          ref: ${{ steps.provider_identity.outputs.sha }}
           path: .gate-provider
           fetch-depth: 1
           persist-credentials: false
@@ -2185,7 +2186,6 @@ jobs:
             exit 1
           fi
 
-
   gate:
     name: Secure Code Gate
     runs-on: ubuntu-latest
@@ -2239,7 +2239,6 @@ jobs:
         with:
           name: hadolint-scan
           path: ${{ runner.temp }}/gate-artifacts/hadolint
-
 
       - name: Aggregate scanner reports
         id: aggregate
@@ -2338,7 +2337,23 @@ jobs:
             "$RUNNER_TEMP/hadolint-findings.json"
 
           # Concatenate normalized findings arrays.
-          if ! jq -s 'add' \
+          if ! jq -s '
+            add |
+            sort_by(
+              (
+                {
+                  critical: 0,
+                  high: 1,
+                  medium: 2,
+                  low: 3,
+                  info: 4,
+                  unknown: 5
+                }[.severity] // 5
+              ),
+              (.file // ""),
+              (.line // 0)
+            )
+          ' \
             "$RUNNER_TEMP/gitleaks-findings.json" \
             "$RUNNER_TEMP/semgrep-findings.json" \
             "$RUNNER_TEMP/osv-findings.json" \
@@ -2393,7 +2408,6 @@ jobs:
                 event: $event,
                 commit: $commit,
                 base_commit: ($osv[0].base_commit // null),
-
                 generated_at: $generated_at
               },
               scanners: {
@@ -2411,6 +2425,7 @@ jobs:
 
           echo "Aggregation completed successfully."
           echo "Total findings: $(jq '.total_findings' "$output/summary.json")"
+
       - name: Evaluate security policy
         id: policy
         if: always() && steps.aggregate.outcome == 'success'
@@ -2560,6 +2575,7 @@ jobs:
 
           echo "Policy evaluation:"
           jq . "$POLICY_FILE"
+
       - name: Create final status report
         id: final_status
         if: always() && steps.aggregate.outcome == 'success' && steps.policy.outcome == 'success'
@@ -2578,7 +2594,8 @@ jobs:
           mv "$STATUS_FILE.tmp" "$STATUS_FILE"
 
           echo "Final status report:"
-          jq . "$STATUS_FILE"       
+          jq . "$STATUS_FILE"
+
       - name: Upload aggregation results
         id: upload
         if: always() && steps.aggregate.outcome == 'success' && steps.final_status.outcome == 'success'
@@ -2591,6 +2608,7 @@ jobs:
             ${{ runner.temp }}/gate-output/status.json
           if-no-files-found: error
           retention-days: 7
+
       - name: Enforce policy decision
         if: always()
         shell: bash
@@ -2640,3 +2658,107 @@ jobs:
               exit 1
               ;;
           esac
+
+  pr_comments:
+    name: PR inline comments
+    runs-on: ubuntu-latest
+    needs:
+      - gate
+    if: always() && github.event_name == 'pull_request'
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Resolve provider workflow identity
+        id: provider_identity
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the provider workflow repository and commit."
+            exit 1
+          fi
+
+      - name: Check out trusted provider
+        id: provider
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .gate-provider
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted PR comment script
+        id: verify_script
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          script="cli/src/pr/post-inline-comments.js"
+
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          [[ -d "$provider" && ! -L "$provider" ]] \
+            || die "The trusted provider checkout is missing or invalid."
+
+          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
+            || die "Could not verify the provider repository identity."
+
+          expected_remote="https://github.com/${PROVIDER_REPO}"
+          if [[ "$remote_url" != "$expected_remote" ]] \
+             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
+            die "The provider checkout does not match the reusable workflow repository."
+          fi
+
+          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
+            || die "Could not verify the provider checkout commit."
+
+          [[ "$head" == "$PROVIDER_SHA" ]] \
+            || die "The provider checkout is not at the expected workflow commit."
+
+          entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
+            || die "Could not verify trusted PR comment script."
+
+          metadata="${entry%%$'\t'*}"
+          read -r mode object_type _ <<< "$metadata"
+
+          if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
+             || [[ "$object_type" != "blob" ]] \
+             || [[ ! -f "$provider/$script" || -L "$provider/$script" ]] \
+             || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$script"; then
+            die "Trusted PR comment script is missing or invalid."
+          fi
+
+      - name: Download aggregated gate results
+        id: download_gate
+        if: always() && steps.verify_script.outcome == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: gate-aggregation
+          path: ${{ runner.temp }}/gate-results
+
+      - name: Post inline PR comments
+        if: steps.verify_script.outcome == 'success' && steps.download_gate.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          FINDINGS_FILE: ${{ runner.temp }}/gate-results/findings.json
+          COMMENT_SCRIPT: ${{ github.workspace }}/.gate-provider/cli/src/pr/post-inline-comments.js
+        run: |
+          set -euo pipefail
+          node "$COMMENT_SCRIPT"
