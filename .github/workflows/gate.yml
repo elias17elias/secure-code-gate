@@ -2478,7 +2478,7 @@ jobs:
             | (
                 [
                   (
-                    ["critical", "high", "medium", "low", "unknown"][]
+                    ["critical", "high", "medium", "low", "unknown", "info"][]
                     as $severity
                     | ($report.summary.by_severity[$severity] // 0) as $actual
                     | $thresholds[$severity] as $maximum
