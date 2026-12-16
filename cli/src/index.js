@@ -17,6 +17,6 @@ try {
     process.stderr.write("Secure Code Gate CLI failed.\n");
     process.exitCode = 1;
   } else {
-    process.exitCode = error.code === "commander.unknownOption" ? 2 : error.exitCode;
+    process.exitCode = error.code === "commander.unknownOption" ? 64 : error.exitCode;
   }
 }

@@ -756,7 +756,7 @@ jobs:
       scan_status: ${{ steps.status.outputs.scan_status }}
       findings_count: ${{ steps.status.outputs.findings_count }}
       comparison_status: ${{ steps.status.outputs.comparison_status }}
-      pr_scan_status: ${{ steps.status.outputs.pr_scan_status }}
+      current_scan_status: ${{ steps.status.outputs.current_scan_status }}
       base_scan_status: ${{ steps.status.outputs.base_scan_status }}
     env:
       OSV_SCANNER_VERSION: "2.7.1"
@@ -1634,12 +1634,12 @@ jobs:
             --arg status "$status" \
             --arg scan_status "$scan_status" \
             --arg comparison_status "$comparison_status" \
-            --arg pr_scan_status "$head_scan_status" \
+            --arg c_scan_status "$head_scan_status" \
             --arg base_scan_status "$base_scan_status" \
             --arg error_type "$error_type" \
             --argjson comparison_applicable "$comparison_applicable" \
             --argjson findings "$findings_json" \
-            --argjson pr_findings "$head_findings_json" \
+            --argjson current_findings "$head_findings_json" \
             --argjson base_findings "$base_findings_json" \
             --argjson new_findings "$new_findings_json" \
             --argjson existing_findings "$existing_findings_json" \
@@ -1663,14 +1663,14 @@ jobs:
               status:$status,
               scan_status:$scan_status,
               comparison_status:$comparison_status,
-              pr_scan_status:$pr_scan_status,
+              current_scan_status:$current_scan_status,
               base_scan_status:$base_scan_status,
               comparison_applicable:$comparison_applicable,
               error_type:(if $error_type == "" then null else $error_type end),
               findings:$findings,
               new_findings:$new_findings,
               existing_findings:$existing_findings,
-              pr_findings:$pr_findings,
+              current_findings:$current_findings,
               base_findings:$base_findings,
               exit_code:$exit_code,
               base_exit_code:$base_exit_code,
@@ -1702,7 +1702,7 @@ jobs:
             echo "scan_status=$status"
             echo "findings_count=$policy_findings_count"
             echo "comparison_status=$comparison_status"
-            echo "pr_scan_status=$head_scan_status"
+            echo "current_scan_status=$head_scan_status"
             echo "base_scan_status=$base_scan_status"
           } >> "$GITHUB_OUTPUT"
 
@@ -2358,7 +2358,8 @@ jobs:
                 high: ([.[] | select(.severity == "high")] | length),
                 medium: ([.[] | select(.severity == "medium")] | length),
                 low: ([.[] | select(.severity == "low")] | length),
-                unknown: ([.[] | select(.severity == "unknown")] | length)
+                unknown: ([.[] | select(.severity == "unknown")] | length),
+                info: ([.[] | select(.severity == "info")] | length)
               },
               by_scanner: {
                 gitleaks: ([.[] | select(.tool == "gitleaks")] | length),
@@ -2431,7 +2432,8 @@ jobs:
                 high: 0,
                 medium: 5,
                 low: 10,
-                unknown: 0
+                unknown: 0,
+                info: 20
               } as $thresholds
 
             | ($report.scanners["osv-scanner"] // {}) as $osv
