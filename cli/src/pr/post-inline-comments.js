@@ -272,7 +272,7 @@ function getExistingFingerprints(comments) {
         }
 
         const match = comment.body.match(
-            /<!-- secure-code-gate:finding:([a-f0-9]{64}) -->/
+            new RegExp("<!-- secure-code-gate:finding:([a-f0-9]{64}) -->")
         );
 
         if (match) {
