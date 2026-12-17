@@ -1,99 +1,462 @@
+
 import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
 
 const {
-  GITHUB_TOKEN,
-  REPOSITORY,
-  PR_NUMBER,
-  COMMIT_SHA,
-  FINDINGS_FILE,
+    GITHUB_TOKEN,
+    REPOSITORY,
+    PR_NUMBER,
+    COMMIT_SHA,
+    FINDINGS_FILE,
 } = process.env;
 
-if (!GITHUB_TOKEN || !REPOSITORY || !PR_NUMBER || !COMMIT_SHA || !FINDINGS_FILE) {
-  throw new Error("Missing required environment variables for posting PR comments.");
+const API_VERSION = "2022-11-28";
+const COMMENT_MARKER = "secure-code-gate:finding:";
+const MAX_COMMENT_MESSAGE_LENGTH = 12000;
+
+function fail(message) {
+    throw new Error(message);
 }
 
-if (!fs.existsSync(FINDINGS_FILE)) {
-  console.log("Aggregated findings.json not found; skipping inline PR comments.");
-  process.exit(0);
+function validateEnvironment() {
+    if (
+        !GITHUB_TOKEN ||
+        !REPOSITORY ||
+        !PR_NUMBER ||
+        !COMMIT_SHA ||
+        !FINDINGS_FILE
+    ) {
+        fail("Missing required environment variables.");
+    }
+
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(REPOSITORY)) {
+        fail(`Invalid repository format: ${REPOSITORY}`);
+    }
+
+    if (!/^\d+$/.test(PR_NUMBER) || Number(PR_NUMBER) < 1) {
+        fail(`Invalid PR number: ${PR_NUMBER}`);
+    }
+
+    if (!/^[0-9a-f]{40}$/i.test(COMMIT_SHA)) {
+        fail("Invalid PR head commit SHA.");
+    }
 }
 
-const raw = JSON.parse(fs.readFileSync(FINDINGS_FILE, "utf8"));
-if (!Array.isArray(raw)) {
-  throw new Error("Aggregated findings.json must contain an array.");
-}
-
-// Ignore findings that do not have a valid file path or positive integer line number.
-const targets = raw.filter((item) => {
-  const file = typeof item?.file === "string" ? item.file.trim() : "";
-  const line = Number(item?.line);
-  return file.length > 0 && Number.isInteger(line) && line > 0;
-});
-
-if (targets.length === 0) {
-  console.log("No findings with a valid file and line number to comment on.");
-  process.exit(0);
-}
-
-const [owner, repo] = REPOSITORY.split("/");
-if (!owner || !repo) {
-  throw new Error(`Invalid repository format: ${REPOSITORY}`);
-}
+const [OWNER, REPO] = (REPOSITORY ?? "").split("/");
+const API_BASE = `https://api.github.com/repos/${OWNER}/${REPO}`;
 
 const headers = {
-  Authorization: `Bearer ${GITHUB_TOKEN}`,
-  Accept: "application/vnd.github+json",
-  "Content-Type": "application/json",
-  "X-GitHub-Api-Version": "2022-11-28",
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+    "Content-Type": "application/json",
+    "X-GitHub-Api-Version": API_VERSION,
 };
 
-// Fetch existing PR review comments to avoid duplicates on re-runs.
-const existingRes = await fetch(
-  `https://api.github.com/repos/${owner}/${repo}/pulls/${PR_NUMBER}/comments?per_page=100`,
-  { headers }
-);
-const existingComments = existingRes.ok ? await existingRes.json() : [];
-const existingKeys = new Set(
-  Array.isArray(existingComments)
-    ? existingComments.map((c) => `${c.path}:${c.line}:${c.body.split("\n")[0]}`)
-    : []
-);
+async function request(url, options = {}) {
+    const response = await fetch(url, {
+        ...options,
+        headers: {
+            ...headers,
+            ...options.headers,
+        },
+    });
 
-for (const item of targets) {
-  const path = item.file.replace(/^\.\//, "");
-  const line = Number(item.line);
-  const severity = String(item.severity ?? "unknown").toUpperCase();
-  const tool = item.tool ? ` (${item.tool})` : "";
-  const rule = item.rule_id ?? item.ruleId ?? item.check_id ?? "";
-  const header = `**[${severity}]${tool}${rule ? ` \`${rule}\`` : ""}**`;
-  const details = item.message ?? item.description ?? "Security finding reported.";
-  const fixText = item.fix ?? item.remediation;
-  const fix = fixText ? `\n\n**Suggested fix:** ${fixText}` : "";
-  const body = `${header}\n${details}${fix}`;
+    if (!response.ok) {
+        const details = await response.text();
 
-  const dedupKey = `${path}:${line}:${header}`;
-  if (existingKeys.has(dedupKey)) {
-    continue;
-  }
-
-  const res = await fetch(
-    `https://api.github.com/repos/${owner}/${repo}/pulls/${PR_NUMBER}/comments`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        body,
-        commit_id: COMMIT_SHA,
-        path,
-        line,
-        side: "RIGHT",
-      }),
+        fail(
+            `GitHub API request failed: ${response.status} ${response.statusText}\n` +
+            `${url}\n${details}`
+        );
     }
-  );
 
-  if (!res.ok) {
-    const errText = await res.text();
-    console.warn(`Skipped inline comment on ${path}:${line} (HTTP ${res.status}): ${errText}`);
-  } else {
-    existingKeys.add(dedupKey);
-  }
+    if (response.status === 204) {
+        return null;
+    }
+
+    return response.json();
 }
+
+/**
+ * Fetch every page returned by a GitHub REST API endpoint.
+ * Failing to retrieve any page is treated as an error.
+ */
+async function fetchAllPages(initialUrl) {
+    const results = [];
+    let url = initialUrl;
+
+    while (url) {
+        const response = await fetch(url, { headers });
+
+        if (!response.ok) {
+            const details = await response.text();
+
+            fail(
+                `Could not retrieve all paginated results: ` +
+                `${response.status} ${response.statusText}\n${details}`
+            );
+        }
+
+        const page = await response.json();
+
+        if (!Array.isArray(page)) {
+            fail(`Expected an array from GitHub API: ${url}`);
+        }
+
+        results.push(...page);
+
+        const linkHeader = response.headers.get("link");
+        const nextLink = linkHeader?.match(/<([^>]+)>;\s*rel="next"/);
+
+        url = nextLink ? nextLink[1] : null;
+    }
+
+    return results;
+}
+
+function normalizeFilePath(value) {
+    if (typeof value !== "string" || value.trim() === "") {
+        return null;
+    }
+
+    let file = value.trim().replaceAll("\\", "/");
+
+    if (
+        file.startsWith("/") ||
+        /^[A-Za-z]:\//.test(file) ||
+        file.includes("\0")
+    ) {
+        return null;
+    }
+
+    file = file.replace(/^\.\//, "");
+
+    const normalized = path.posix.normalize(file);
+
+    if (
+        normalized === "." ||
+        normalized === ".." ||
+        normalized.startsWith("../")
+    ) {
+        return null;
+    }
+
+    return normalized;
+}
+
+function getFindingLine(item) {
+    const line = Number(item?.line);
+
+    if (!Number.isSafeInteger(line) || line < 1) {
+        return null;
+    }
+
+    return line;
+}
+
+function getFindingFingerprint(item, file, line) {
+    const identity = [
+        item?.tool ?? "",
+        item?.ruleId ?? item?.rule_id ?? item?.check_id ?? "",
+        file,
+        line,
+        item?.message ?? item?.title ?? "",
+    ].join("\0");
+
+    return crypto
+        .createHash("sha256")
+        .update(identity)
+        .digest("hex");
+}
+
+function getFindingDetails(item) {
+    const severity = String(item?.severity ?? "unknown").toUpperCase();
+    const tool = item?.tool ? ` (${item.tool})` : "";
+    const rule = item?.ruleId ?? item?.rule_id ?? item?.check_id ?? "";
+    const title = item?.title ?? item?.message ?? "Security finding";
+    const message = item?.message ?? item?.description ?? "";
+
+    const fixText = item?.fix ?? item?.remediation;
+
+    const details = [
+        `**[${severity}]${tool}${rule ? ` \`${rule}\`` : ""}**`,
+        "",
+        `**${title}**`,
+        message,
+    ];
+
+    if (fixText) {
+        details.push("", `**Suggested fix:** ${fixText}`);
+    }
+
+    let body = details.join("\n").trim();
+
+    if (body.length > MAX_COMMENT_MESSAGE_LENGTH) {
+        body =
+            body.slice(0, MAX_COMMENT_MESSAGE_LENGTH) +
+            "\n\n_(Comment truncated.)_";
+    }
+
+    return body;
+}
+
+/**
+ * Parse a unified diff patch and collect valid RIGHT-side line numbers.
+ *
+ * Context lines and added lines exist in the new version of the file.
+ * Deleted lines do not have a RIGHT-side line number.
+ */
+function getRightSideDiffLines(patch) {
+    const lines = new Set();
+
+    if (typeof patch !== "string" || patch.length === 0) {
+        return lines;
+    }
+
+    let newLine = null;
+
+    for (const line of patch.split("\n")) {
+        if (line.startsWith("@@")) {
+            const match = line.match(
+                /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/
+            );
+
+            newLine = match ? Number(match[1]) : null;
+            continue;
+        }
+
+        if (newLine === null) {
+            continue;
+        }
+
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+            lines.add(newLine);
+            newLine++;
+            continue;
+        }
+
+        if (line.startsWith("-") && !line.startsWith("---")) {
+            continue;
+        }
+
+        if (line.startsWith(" ")) {
+            lines.add(newLine);
+            newLine++;
+        }
+    }
+
+    return lines;
+}
+
+async function getPullRequestFiles() {
+    const url =
+        `${API_BASE}/pulls/${PR_NUMBER}/files?per_page=100&page=1`;
+
+    return fetchAllPages(url);
+}
+
+async function getExistingReviewComments() {
+    const url =
+        `${API_BASE}/pulls/${PR_NUMBER}/comments?per_page=100&page=1`;
+
+    return fetchAllPages(url);
+}
+
+function getExistingFingerprints(comments) {
+    const fingerprints = new Set();
+
+    for (const comment of comments) {
+        if (typeof comment.body !== "string") {
+            continue;
+        }
+
+        const match = comment.body.match(
+            /<!-- secure-code-gate:finding:([a-f0-9]{64}) -->/
+        );
+
+        if (match) {
+            fingerprints.add(match[1]);
+        }
+    }
+
+    return fingerprints;
+}
+
+async function postInlineComment({
+    file,
+    line,
+    fingerprint,
+    body,
+}) {
+    const markedBody =
+        `${body}\n\n<!-- ${COMMENT_MARKER}${fingerprint} -->`;
+
+    return request(`${API_BASE}/pulls/${PR_NUMBER}/comments`, {
+        method: "POST",
+        body: JSON.stringify({
+            body: markedBody,
+            commit_id: COMMIT_SHA,
+            path: file,
+            line,
+            side: "RIGHT",
+        }),
+    });
+}
+
+async function main() {
+    validateEnvironment();
+
+    if (!fs.existsSync(FINDINGS_FILE)) {
+        console.log("findings.json is missing. Skipping PR comments.");
+        return;
+    }
+
+    let findings;
+
+    try {
+        findings = JSON.parse(
+            fs.readFileSync(FINDINGS_FILE, "utf8")
+        );
+    } catch (error) {
+        fail(`Could not parse findings.json: ${error.message}`);
+    }
+
+    if (!Array.isArray(findings)) {
+        fail("findings.json must contain a JSON array.");
+    }
+
+    const targets = [];
+
+    for (const item of findings) {
+        const file = normalizeFilePath(item?.file);
+        const line = getFindingLine(item);
+
+        if (!file || !line) {
+            continue;
+        }
+
+        const fingerprint = getFindingFingerprint(item, file, line);
+
+        targets.push({
+            item,
+            file,
+            line,
+            fingerprint,
+            body: getFindingDetails(item),
+        });
+    }
+
+    if (targets.length === 0) {
+        console.log("No findings with valid file paths and line numbers.");
+        return;
+    }
+
+    console.log(`Findings eligible for PR comment checks: ${targets.length}`);
+
+    // Retrieve both datasets before posting anything.
+    // An API failure here must not be interpreted as an empty result.
+    const [files, existingComments] = await Promise.all([
+        getPullRequestFiles(),
+        getExistingReviewComments(),
+    ]);
+
+    const diffLinesByFile = new Map();
+
+    for (const file of files) {
+        if (typeof file.filename !== "string") {
+            continue;
+        }
+
+        diffLinesByFile.set(
+            file.filename,
+            getRightSideDiffLines(file.patch)
+        );
+    }
+
+    const existingFingerprints =
+        getExistingFingerprints(existingComments);
+
+    const stats = {
+        eligible: targets.length,
+        posted: 0,
+        duplicates: 0,
+        outsideDiff: 0,
+        invalidFiles: 0,
+        failed: 0,
+    };
+
+    // Avoid posting the same finding twice within a single execution.
+    const processed = new Set();
+
+    for (const target of targets) {
+        const {
+            file,
+            line,
+            fingerprint,
+            body,
+        } = target;
+
+        if (processed.has(fingerprint)) {
+            stats.duplicates++;
+            continue;
+        }
+
+        processed.add(fingerprint);
+
+        if (existingFingerprints.has(fingerprint)) {
+            stats.duplicates++;
+            continue;
+        }
+
+        if (!diffLinesByFile.has(file)) {
+            stats.invalidFiles++;
+            console.log(`Skipping file not present in PR: ${file}`);
+            continue;
+        }
+
+        const validLines = diffLinesByFile.get(file);
+
+        // GitHub may omit patches for binary files or very large diffs.
+        // In that case we cannot safely establish a valid comment position.
+        if (!validLines || !validLines.has(line)) {
+            stats.outsideDiff++;
+            console.log(
+                `Skipping finding outside available PR diff: ${file}:${line}`
+            );
+            continue;
+        }
+
+        try {
+            await postInlineComment({
+                file,
+                line,
+                fingerprint,
+                body,
+            });
+
+            existingFingerprints.add(fingerprint);
+            stats.posted++;
+
+            console.log(`Posted inline comment: ${file}:${line}`);
+        } catch (error) {
+            stats.failed++;
+
+            console.error(
+                `Failed to post comment on ${file}:${line}: ${error.message}`
+            );
+        }
+    }
+
+    console.log("\nPR inline comment summary:");
+    console.log(JSON.stringify(stats, null, 2));
+
+    if (stats.failed > 0) {
+        fail(`${stats.failed} inline PR comment(s) could not be posted.`);
+    }
+}
+
+main().catch((error) => {
+    console.error(`::error::${error.message}`);
+    process.exitCode = 1;
+});
