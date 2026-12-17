@@ -105,7 +105,7 @@ async function scanFile(filePath, sourcePath, dependencies) {
   try {
     result = await dependencies.execFile(
       "hadolint",
-      ["--no-fail", "--no-color", "-f", "json", filePath],
+      ["--disable-ignore-pragma", "--no-fail", "--no-color", "-f", "json", filePath],
       {
         encoding: "utf8",
         shell: false,

@@ -1052,6 +1052,9 @@ jobs:
               exit 1
             fi
           fi
+          
+      - name: Create trusted OSV config
+        run: touch "$RUNNER_TEMP/osv-scanner.toml"
 
       - name: Run OSV-Scanner on current commit
         id: head_scan
@@ -1089,6 +1092,7 @@ jobs:
           fi
 
           if (cd "$SCAN_DIR" && "$OSV_BINARY" scan source \
+            --config "$RUNNER_TEMP/osv-scanner.toml" \
             -r --format json --verbosity error \
             --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
             scanner_exit_code=0
