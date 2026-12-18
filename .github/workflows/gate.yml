@@ -2145,7 +2145,7 @@ jobs:
             if [[ "$findings" -gt 0 ]]; then
               status=findings
             else
-              if [[ "$foundDockerfiles" != "true" ]]; then
+              if [[ "$FOUND_DOCKERFILES" != "true" ]]; then
                 status=not_applicable
               else
               status=clean
