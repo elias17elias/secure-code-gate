@@ -1754,7 +1754,7 @@ jobs:
       findings_count: ${{ steps.status.outputs.findings_count }}
     env:
       HADOLINT_VERSION: "2.15.1"
-      HADOLINT_SHA256: "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507"      
+      HADOLINT_SHA256: "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507"
     steps:
       - name: Check out consumer source
         id: consumer
@@ -2168,7 +2168,8 @@ jobs:
       - osv
       - hadolint
     if: always()
-    permissions: {}
+    permissions: 
+      contents: read
 
     steps:
       - name: Prepare aggregation directory
@@ -2213,9 +2214,95 @@ jobs:
           name: hadolint-scan
           path: ${{ runner.temp }}/gate-artifacts/hadolint
 
+      - name: Resolve provider workflow identity
+        id: provider_identity
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the provider workflow repository and commit."
+            exit 1
+          fi
+
+      - name: Check out trusted provider
+        id: provider
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .gate-provider
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out trusted exceptions file
+        id: trusted_exceptions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: .gate-trusted
+          sparse-checkout: .security-gate
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted apply exceptions script
+        id: verify_script
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          script="cli/src/exceptions/apply-exceptions.js"
+
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          [[ -d "$provider" && ! -L "$provider" ]] \
+            || die "The trusted provider checkout is missing or invalid."
+
+          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
+            || die "Could not verify the provider repository identity."
+
+          expected_remote="https://github.com/${PROVIDER_REPO}"
+          if [[ "$remote_url" != "$expected_remote" ]] \
+             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
+            die "The provider checkout does not match the reusable workflow repository."
+          fi
+
+          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
+            || die "Could not verify the provider checkout commit."
+
+          [[ "$head" == "$PROVIDER_SHA" ]] \
+            || die "The provider checkout is not at the expected workflow commit."
+
+          entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
+            || die "Could not verify trusted apply exceptions script."
+
+          metadata="${entry%%$'\t'*}"
+          read -r mode object_type _ <<< "$metadata"
+
+          if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
+             || [[ "$object_type" != "blob" ]] \
+             || [[ ! -f "$provider/$script" || -L "$provider/$script" ]] \
+             || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$script"; then
+            die "Trusted apply exceptions script is missing or invalid."
+          fi
       - name: Aggregate scanner reports
         id: aggregate
-        if: always()
+        if: >-
+            always() && 
+            steps.provider_identity.outcome == 'success' &&
+            steps.provider.outcome == 'success' &&
+            steps.trusted_exceptions.outcome == 'success' &&
+            steps.verify_script.outcome == 'success'
         env:
           SECRETS_DOWNLOAD: ${{ steps.download_secrets.outcome }}
           SAST_DOWNLOAD: ${{ steps.download_sast.outcome }}
@@ -2335,7 +2422,17 @@ jobs:
             die "Could not aggregate scanner findings."
           fi
 
-          mv "$output/findings.json.tmp" "$output/findings.json"
+          mv "$output/findings.json.tmp" "$output/all-findings.json"
+          [[ ! -L "$GITHUB_WORKSPACE/.gate-trusted/.security-gate" ]] \
+            || die "Invalid exceptions folder."
+          exceptions_file="$GITHUB_WORKSPACE/.gate-trusted/.security-gate/exceptions.json"
+          [[ ! -e "$exceptions_file" || ( -f "$exceptions_file" && ! -L "$exceptions_file" ) ]] \
+            || die "The exceptions file must be a regular file."
+
+          node "$GITHUB_WORKSPACE/.gate-provider/cli/src/exceptions/apply-exceptions.js" \
+            "$exceptions_file" "$output/all-findings.json" \
+            "$output/findings.json" "$output/suppressed.json" \
+            || die "Applying exceptions failed."
 
           # Calculate summary from the unified findings array.
           if ! jq '
@@ -2374,6 +2471,7 @@ jobs:
             --slurpfile osv "$input/osv/status.json" \
             --slurpfile hadolint "$input/hadolint/status.json" \
             --slurpfile summary "$output/summary.json" \
+            --slurpfile suppressed "$output/suppressed.json" \
             '{
               schema_version: $schema_version,
               metadata: {
@@ -2389,6 +2487,7 @@ jobs:
                 "osv-scanner": $osv[0],
                 hadolint: $hadolint[0]
               },
+              suppressed: $suppressed[0],
               summary: $summary[0]
             }' > "$output/aggregation.json.tmp"; then
             die "Could not generate the intermediate aggregation report."
@@ -2579,6 +2678,7 @@ jobs:
             ${{ runner.temp }}/gate-output/findings.json
             ${{ runner.temp }}/gate-output/aggregation.json
             ${{ runner.temp }}/gate-output/status.json
+            ${{ runner.temp }}/gate-output/suppressed.json
           if-no-files-found: error
           retention-days: 7
 
