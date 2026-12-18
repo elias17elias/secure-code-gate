@@ -772,6 +772,7 @@ jobs:
       base_scan_status: ${{ steps.status.outputs.base_scan_status }}
     env:
       OSV_SCANNER_VERSION: "2.7.1"
+      OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
 
     steps:
       - name: Check out consumer source
@@ -943,7 +944,7 @@ jobs:
             fi
           done
 
-      - name: Install OSV-Scanner with official checksum verification
+      - name: Install OSV-Scanner with pinned checksum verification
         id: install
         continue-on-error: true
         run: |
@@ -955,7 +956,7 @@ jobs:
           install_dir="$RUNNER_TEMP/osv-scanner"
           install_log="$RUNNER_TEMP/osv-install.log"
           binary="$install_dir/osv-scanner"
-          checksums="$install_dir/osv-scanner_SHA256SUMS"
+
           install_succeeded=1
 
           if ! rm -rf -- "$install_dir" || ! mkdir -p "$install_dir"; then
@@ -969,26 +970,9 @@ jobs:
             install_succeeded=0
           fi
 
-          if [[ "$install_succeeded" -eq 1 ]] \
-             && ! curl --fail --silent --show-error --location --retry 3 \
-               "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_SHA256SUMS" \
-               --output "$checksums" >> "$install_log" 2>&1; then
-            install_succeeded=0
-          fi
-
-          checksum=""
           if [[ "$install_succeeded" -eq 1 ]]; then
-            if ! checksum=$(awk \
-              '$2 == "osv-scanner_linux_amd64" { count++; value=$1 }
-               END { if (count != 1) exit 1; print value }' \
-              "$checksums"); then
-              install_succeeded=0
-            elif [[ ! "$checksum" =~ ^[0-9a-f]{64}$ ]]; then
-              install_succeeded=0
-            elif ! printf '%s  %s\n' "$checksum" "$binary" \
-              | sha256sum --check --status; then
-              install_succeeded=0
-            fi
+            printf '%s  %s\n' "$OSV_SCANNER_SHA256" "$binary" | sha256sum --check --status \
+              >> "$install_log" 2>&1 || install_succeeded=0
           fi
 
           if [[ "$install_succeeded" -eq 1 ]] && ! chmod 0755 "$binary"; then
@@ -1064,7 +1048,7 @@ jobs:
               exit 1
             fi
           fi
-          
+
       - name: Create trusted OSV config
         run: touch "$RUNNER_TEMP/osv-scanner.toml"
 
@@ -1191,6 +1175,7 @@ jobs:
           fi
 
           if (cd "$SCAN_DIR" && "$OSV_BINARY" scan source \
+            --config "$RUNNER_TEMP/osv-scanner.toml" \
             -r --format json --verbosity error \
             --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
             scanner_exit_code=0
@@ -1769,6 +1754,7 @@ jobs:
       findings_count: ${{ steps.status.outputs.findings_count }}
     env:
       HADOLINT_VERSION: "2.15.1"
+      HADOLINT_SHA256: "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507"      
     steps:
       - name: Check out consumer source
         id: consumer
@@ -1896,7 +1882,7 @@ jobs:
           rm -f -- "$out_dir/findings.json" "$out_dir/status.json" \
             "$out_dir/status.json.tmp"
 
-      - name: Install Hadolint with official checksum verification
+      - name: Install Hadolint with pinned checksum verification
         id: install
         if: always() && steps.prepare.outcome == 'success' && steps.consumer.outcome == 'success' && steps.provider_identity.outcome == 'success' && steps.provider.outcome == 'success' && steps.validate_checkouts.outcome == 'success'
         run: |
@@ -1908,7 +1894,7 @@ jobs:
           install_dir="$RUNNER_TEMP/hadolint-bin"
           install_log="$RUNNER_TEMP/hadolint-install.log"
           binary="$install_dir/hadolint-linux-x86_64"
-          checksums="$install_dir/checksums.sha256"
+
           install_succeeded=1
 
           if ! rm -rf -- "$install_dir" \
@@ -1924,39 +1910,11 @@ jobs:
             install_succeeded=0
           fi
 
-          if [[ "$install_succeeded" -eq 1 ]] \
-             && ! curl --fail --silent --show-error --location --retry 3 \
-               "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/checksums.sha256" \
-               --output "$checksums" >> "$install_log" 2>&1; then
-            install_succeeded=0
-          fi
-
-          checksum=""
           if [[ "$install_succeeded" -eq 1 ]]; then
-            if ! checksum=$(awk '
-              {
-                filename=$2
-                sub(/^\*/, "", filename)
-                if (filename == "hadolint-linux-x86_64") {
-                  count++
-                  if (NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/) {
-                    malformed=1
-                  } else {
-                    checksum=tolower($1)
-                  }
-                }
-              }
-              END {
-                if (count != 1 || malformed) exit 1
-                print checksum
-              }' "$checksums"); then
-              install_succeeded=0
-            elif ! printf '%s  %s\n' "$checksum" "$binary" \
-              | sha256sum --check --status; then
-              install_succeeded=0
-            fi
+            printf '%s  %s\n' "$HADOLINT_SHA256" "$binary" | sha256sum --check --status \
+            >> "$install_log" 2>&1 || install_succeeded=0
           fi
-
+          
           if [[ "$install_succeeded" -eq 1 ]] \
              && ! mv -- "$binary" "$install_dir/hadolint"; then
             install_succeeded=0
@@ -2679,7 +2637,10 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - gate
-    if: always() && github.event_name == 'pull_request'
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 10
     permissions:
       contents: read

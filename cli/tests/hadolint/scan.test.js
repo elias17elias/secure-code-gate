@@ -169,7 +169,8 @@ test("aggregates normalized findings in deterministic file order", async () => {
       ["DL3006", "a/Dockerfile"],
       ["DL3007", "z/Dockerfile"],
     ]);
-    assert.deepEqual(fixture.calls[0][1].slice(0, 5), [
+    assert.deepEqual(fixture.calls[0][1].slice(0, 6), [
+      "--disable-ignore-pragma",
       "--no-fail",
       "--no-color",
       "-f",

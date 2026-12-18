@@ -14,6 +14,7 @@ const {
 const API_VERSION = "2022-11-28";
 const COMMENT_MARKER = "secure-code-gate:finding:";
 const MAX_COMMENT_MESSAGE_LENGTH = 12000;
+const MAX_POSTED_COMMENTS = 30;
 
 function fail(message) {
     throw new Error(message);
@@ -28,18 +29,22 @@ function validateEnvironment() {
         !FINDINGS_FILE
     ) {
         fail("Missing required environment variables.");
+
     }
 
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(REPOSITORY)) {
         fail(`Invalid repository format: ${REPOSITORY}`);
+
     }
 
     if (!/^\d+$/.test(PR_NUMBER) || Number(PR_NUMBER) < 1) {
         fail(`Invalid PR number: ${PR_NUMBER}`);
+
     }
 
     if (!/^[0-9a-f]{40}$/i.test(COMMIT_SHA)) {
         fail("Invalid PR head commit SHA.");
+
     }
 }
 
@@ -125,7 +130,7 @@ function normalizeFilePath(value) {
     if (
         file.startsWith("/") ||
         /^[A-Za-z]:\//.test(file) ||
-        file.includes("\0")
+        /[\x00-\x1f\x7f]/.test(file)
     ) {
         return null;
     }
@@ -177,14 +182,26 @@ function getFindingDetails(item) {
     const title = item?.title ?? item?.message ?? "Security finding";
     const message = item?.message ?? item?.description ?? "";
 
-    const fixText = item?.fix ?? item?.remediation;
+
+    function hadolintFix(ruleId) {
+        if (/^DL\d+$/.test(ruleId)) return `See https://github.com/hadolint/hadolint/wiki/${ruleId}`;
+        if (/^SC\d+$/.test(ruleId)) return `See https://www.shellcheck.net/wiki/${ruleId}`;
+        return null;
+    }
+    function gitleaksFix() {
+        return "Remove the secret from the code, rotate it immediately, and load it from a secret store or environment variable."
+    }
+    const fixText = item?.tool === "hadolint" ? hadolintFix(rule) : item?.tool === "gitleaks" ? gitleaksFix() : null;
 
     const details = [
         `**[${severity}]${tool}${rule ? ` \`${rule}\`` : ""}**`,
         "",
         `**${title}**`,
-        message,
     ];
+
+    if (message && message !== title) {
+        details.push(message);
+    }
 
     if (fixText) {
         details.push("", `**Suggested fix:** ${fixText}`);
@@ -230,13 +247,13 @@ function getRightSideDiffLines(patch) {
             continue;
         }
 
-        if (line.startsWith("+") && !line.startsWith("+++")) {
+        if (line.startsWith("+")) {
             lines.add(newLine);
             newLine++;
             continue;
         }
 
-        if (line.startsWith("-") && !line.startsWith("---")) {
+        if (line.startsWith("-")) {
             continue;
         }
 
@@ -304,6 +321,32 @@ async function postInlineComment({
     });
 }
 
+function appendSummary(skipped) {
+    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+    if (!summaryPath || skipped.length === 0) return;
+
+    const clean = (v) => String(v ?? "").replace(/[\r\n`|<>]/g, " ").slice(0, 120);
+    const rows = skipped.slice(0, 50).map(({ item, reason }) =>
+        `| ${clean(item?.severity)} | ${clean(item?.tool)} | \`${clean(item?.ruleId)}\` | ` +
+        `\`${clean(item?.file)}${item?.line ? ":" + clean(item.line) : ""}\` | ${reason} |`
+    );
+
+    const lines = [
+        "### Findings without an inline comment",
+        "",
+        "| Severity | Tool | Rule | Location | Reason |",
+        "| --- | --- | --- | --- | --- |",
+        ...rows,
+    ];
+    if (skipped.length > 50) lines.push("", `_${skipped.length - 50} more not shown._`);
+
+    try {
+        fs.appendFileSync(summaryPath, lines.join("\n") + "\n");
+    } catch {
+        console.log("::warning::Could not write the job summary.");
+    }
+}
+
 async function main() {
     validateEnvironment();
 
@@ -327,12 +370,13 @@ async function main() {
     }
 
     const targets = [];
-
+    const skipped = [];
     for (const item of findings) {
         const file = normalizeFilePath(item?.file);
         const line = getFindingLine(item);
 
         if (!file || !line) {
+            skipped.push({ item, reason: "no line number" });
             continue;
         }
 
@@ -349,6 +393,7 @@ async function main() {
 
     if (targets.length === 0) {
         console.log("No findings with valid file paths and line numbers.");
+        appendSummary(skipped);
         return;
     }
 
@@ -384,6 +429,7 @@ async function main() {
         outsideDiff: 0,
         invalidFiles: 0,
         failed: 0,
+        skippedLimit: 0,
     };
 
     // Avoid posting the same finding twice within a single execution.
@@ -426,7 +472,10 @@ async function main() {
             );
             continue;
         }
-
+        if (stats.posted >= MAX_POSTED_COMMENTS) {
+            stats.skippedLimit++;
+            continue;
+        }
         try {
             await postInlineComment({
                 file,
@@ -437,26 +486,36 @@ async function main() {
 
             existingFingerprints.add(fingerprint);
             stats.posted++;
+            await new Promise((resolve) => setTimeout(resolve, 300));
 
             console.log(`Posted inline comment: ${file}:${line}`);
         } catch (error) {
             stats.failed++;
-
-            console.error(
-                `Failed to post comment on ${file}:${line}: ${error.message}`
+            if (stats.skippedLimit > 0) {
+                console.log(
+                    `::warning::${stats.skippedLimit} finding(s) were not commented on ` +
+                    `(limit: ${MAX_POSTED_COMMENTS}). See the gate report for all findings.`
+                );
+            }
+            console.log(
+                `::warning::Could not post comment on ${file}:${line}: ` +
+                error.message.split("\n")[0]
             );
         }
     }
 
     console.log("\nPR inline comment summary:");
     console.log(JSON.stringify(stats, null, 2));
+    appendSummary(skipped);
 
     if (stats.failed > 0) {
-        fail(`${stats.failed} inline PR comment(s) could not be posted.`);
+        console.log(
+            `::warning::${stats.failed} inline PR comment(s) could not be posted. ` +
+            "This does not affect the gate verdict."
+        );
     }
 }
 
 main().catch((error) => {
-    console.error(`::error::${error.message}`);
-    process.exitCode = 1;
+    console.log(`::warning::PR comments skipped: ${error.message.split("\n")[0]}`);
 });
