@@ -2429,6 +2429,12 @@ jobs:
           [[ ! -e "$exceptions_file" || ( -f "$exceptions_file" && ! -L "$exceptions_file" ) ]] \
             || die "The exceptions file must be a regular file."
 
+          if [[ -e "$exceptions_file" ]]; then
+            echo "Using exceptions file from the trusted base checkout."
+          else
+            echo "No exceptions file found in the trusted base checkout."
+          fi
+
           node "$GITHUB_WORKSPACE/.gate-provider/cli/src/exceptions/apply-exceptions.js" \
             "$exceptions_file" "$output/all-findings.json" \
             "$output/findings.json" "$output/suppressed.json" \
@@ -2472,24 +2478,38 @@ jobs:
             --slurpfile hadolint "$input/hadolint/status.json" \
             --slurpfile summary "$output/summary.json" \
             --slurpfile suppressed "$output/suppressed.json" \
-            '{
-              schema_version: $schema_version,
-              metadata: {
-                repository: $repository,
-                event: $event,
-                commit: $commit,
-                base_commit: ($osv[0].base_commit // null),
-                generated_at: $generated_at
-              },
-              scanners: {
-                gitleaks: $gitleaks[0],
-                semgrep: $semgrep[0],
-                "osv-scanner": $osv[0],
-                hadolint: $hadolint[0]
-              },
-              suppressed: $suppressed[0],
-              summary: $summary[0]
-            }' > "$output/aggregation.json.tmp"; then
+            '
+            def stamps: [.install_started, .install_finished, .scan_started, .scan_finished,
+                        .base_scan_started, .base_scan_finished]
+                        | map(select(type == "string" and length > 0) | fromdateiso8601);
+
+            ([$gitleaks[0], $semgrep[0], $osv[0], $hadolint[0]] | map(stamps) | add) as $t
+            | {
+                schema_version: $schema_version,
+                metadata: {
+                  repository: $repository,
+                  event: $event,
+                  commit: $commit,
+                  base_commit: ($osv[0].base_commit // null),
+                  generated_at: $generated_at
+                },
+                scanners: {
+                  gitleaks: $gitleaks[0],
+                  semgrep: $semgrep[0],
+                  "osv-scanner": $osv[0],
+                  hadolint: $hadolint[0]
+                },
+                summary: $summary[0],
+                suppressed: $suppressed[0],
+                timing: (
+                  if ($t | length) == 0 then null
+                  else {
+                    started_at: ($t | min | todateiso8601),
+                    finished_at: ($t | max | todateiso8601),
+                    duration_seconds: (($t | max) - ($t | min))
+                  } end
+                )
+              }' > "$output/aggregation.json.tmp"; then
             die "Could not generate the intermediate aggregation report."
           fi
 
