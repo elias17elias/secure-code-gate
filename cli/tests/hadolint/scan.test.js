@@ -135,7 +135,7 @@ test("returns no findings and does not invoke Hadolint when no Dockerfiles exist
     await fixture.addFile("src/app.js");
     assert.deepEqual(
       await runHadolintScan(fixture.source, fixture.dependencies),
-      [],
+      {foundDockerfiles: false, findings: []},
     );
     assert.equal(fixture.calls.length, 0);
   } finally {
@@ -162,7 +162,7 @@ test("aggregates normalized findings in deterministic file order", async () => {
       return { stdout: JSON.stringify([finding]), stderr: "" };
     };
 
-    const findings = await runHadolintScan(fixture.source, fixture.dependencies);
+    const {findings} = await runHadolintScan(fixture.source, fixture.dependencies);
 
     assert.deepEqual(fixture.calls.map((call) => call[1].at(-1)), [aFile, zFile]);
     assert.deepEqual(findings.map(({ ruleId, file }) => [ruleId, file]), [

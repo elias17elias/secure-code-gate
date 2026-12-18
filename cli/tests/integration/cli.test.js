@@ -70,7 +70,10 @@ async function runCli({
   gitleaksScan = async () => [],
   semgrepScan = async () => [],
   osvScan = async () => [],
-  hadolintScan = async () => [],
+  hadolintScan = async () => ({
+    foundDockerfiles: false,
+    findings: [],
+  }),
   source = "./source",
 } = {}) {
   let output = "";
@@ -114,7 +117,7 @@ test("returns an empty array and exit code 0 when all scanners are clean", async
     },
     hadolintScan: async (source) => {
       calls.push(["hadolint", source]);
-      return [];
+      return { foundDockerfiles: true, findings: [] };
     },
   });
 
@@ -149,7 +152,7 @@ test("starts all scans before waiting for any result", async () => {
     },
     hadolintScan: async () => {
       hadolintStarted = true;
-      return [hadolintFinding];
+      return { foundDockerfiles: true, findings: [hadolintFinding] };
     },
   });
 
@@ -188,7 +191,7 @@ test("returns exit code 2 for OSV-only findings with a null line", async () => {
 });
 
 test("returns exit code 2 for Hadolint-only findings", async () => {
-  const result = await runCli({ hadolintScan: async () => [hadolintFinding] });
+  const result = await runCli({ hadolintScan: async () => ({ foundDockerfiles: true, findings: [hadolintFinding] }) });
 
   assert.deepEqual(result.findings, [hadolintFinding]);
   assert.equal(result.exitCode, 2);
@@ -199,7 +202,7 @@ test("concatenates findings in scanner order without reshaping", async () => {
     gitleaksScan: async () => [gitleaksFinding],
     semgrepScan: async () => [semgrepFinding],
     osvScan: async () => [osvFinding],
-    hadolintScan: async () => [hadolintFinding],
+    hadolintScan: async () => ({ foundDockerfiles: true, findings: [hadolintFinding] }),
   });
 
   assert.deepEqual(result.findings, [

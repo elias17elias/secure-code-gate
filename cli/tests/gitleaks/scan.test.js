@@ -78,7 +78,7 @@ test("scan --help describes the scan command and source option", async () => {
   let output = "";
   const program = createProgram({
     stdout: { write: (text) => (output += text) },
-    stderr: { write: () => {} },
+    stderr: { write: () => { } },
   });
 
   await assert.rejects(
@@ -300,9 +300,12 @@ test("the CLI prints normalized JSON and sets the findings exit code", async () 
     scanDependencies: dependencies,
     semgrepScan: async () => [],
     osvScan: async () => [],
-    hadolintScan: async () => [],
+    hadolintScan: async () => ({
+      foundDockerfiles: true,
+      findings: [],
+    }),
     stdout: { write: (text) => (output += text) },
-    stderr: { write: () => {} },
+    stderr: { write: () => { } },
     setExitCode: (code) => {
       exitCode = code;
     },

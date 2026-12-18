@@ -154,5 +154,5 @@ export async function runHadolintScan(source, overrides = {}) {
   for (const filePath of dockerfiles) {
     findings.push(...(await scanFile(filePath, sourcePath, dependencies)));
   }
-  return findings;
+  return {foundDockerfiles: dockerfiles.length > 0, findings};
 }

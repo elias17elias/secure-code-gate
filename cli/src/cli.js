@@ -60,7 +60,7 @@ export function createProgram({
         const gitleaksFindings = gitleaksResult.value;
         const semgrepFindings = semgrepResult.value;
         const osvFindings = osvResult.value;
-        const hadolintFindings = hadolintResult.value;
+        const hadolintFindings = hadolintResult.value.findings;
         const allFindings = [
           ...gitleaksFindings,
           ...semgrepFindings,

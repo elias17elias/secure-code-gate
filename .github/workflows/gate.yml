@@ -1427,6 +1427,7 @@ jobs:
           CONSUMER_REPOSITORY: ${{ github.repository }}
           CONSUMER_COMMIT_SHA: ${{ github.sha }}
           COMPARISON_BASE_SHA: ${{ steps.resolve_base.outputs.base_sha }}
+
         run: |
           set -uo pipefail
 
@@ -1475,7 +1476,11 @@ jobs:
           if [[ "$HEAD_SCAN_OUTCOME" == "success" ]] \
              && [[ "$HEAD_NORMALIZE_OUTCOME" == "success" ]] \
              && [[ "$VALIDATE_HEAD_OUTCOME" == "success" ]]; then
-            head_scan_status=success
+            if [[ "$HEAD_SCANNER_EXIT_CODE" == "128" ]]; then
+              head_scan_status=not_applicable
+            else
+              head_scan_status=success
+            fi
           fi
 
           if [[ "$COMPARISON_REQUIRED" == "true" ]]; then
@@ -1484,7 +1489,11 @@ jobs:
                && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
                && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
                && [[ "$VALIDATE_BASE_OUTCOME" == "success" ]]; then
-              base_scan_status=success
+              if [[ "$BASE_SCANNER_EXIT_CODE" == "128" ]]; then
+                base_scan_status=not_applicable
+              else
+                base_scan_status=success
+              fi
             elif [[ "$BASE_CHECKOUT_OUTCOME" == "failure" ]] \
                || [[ "$BASE_VERIFY_OUTCOME" == "failure" ]] \
                || [[ "$BASE_SCAN_OUTCOME" == "failure" ]] \
@@ -1623,7 +1632,55 @@ jobs:
             dependency_source_disappeared=true
           fi
 
-          if [[ "$status" != "clean" && "$status" != "findings" ]]; then
+          # No dependency sources exist in the current commit and,
+          # when comparison is required, none exist in the base either.
+          if [[ "$HEAD_SCANNER_EXIT_CODE" == "128" ]] \
+             && [[ "$HEAD_SCAN_OUTCOME" == "success" ]] \
+             && [[ "$HEAD_NORMALIZE_OUTCOME" == "success" ]] \
+             && [[ "$VALIDATE_HEAD_OUTCOME" == "success" ]] \
+             && [[ "$HEAD_FINDINGS_COUNT" == "0" ]]; then
+
+            if [[ "$COMPARISON_REQUIRED" != "true" ]]; then
+              if [[ "$NO_BASELINE_OUTCOME" == "success" ]] \
+                 && [[ "$NEW_FINDINGS_COUNT" == "0" ]] \
+                 && [[ "$EXISTING_FINDINGS_COUNT" == "0" ]]; then
+                status=not_applicable
+                scan_status=not_applicable
+                comparison_status=not_applicable
+                comparison_applicable=false
+                error_type=""
+                policy_findings_count=0
+                new_findings=0
+                existing_findings=0
+                new_findings_json=0
+                existing_findings_json=0
+              fi
+
+            elif [[ "$BASE_SCANNER_EXIT_CODE" == "128" ]] \
+               && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
+               && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
+               && [[ "$VALIDATE_BASE_OUTCOME" == "success" ]] \
+               && [[ "$BASE_FINDINGS_COUNT" == "0" ]] \
+               && [[ "$COMPARE_OUTCOME" == "success" ]] \
+               && [[ "$NEW_FINDINGS_COUNT" == "0" ]] \
+               && [[ "$EXISTING_FINDINGS_COUNT" == "0" ]]; then
+
+              status=not_applicable
+              scan_status=not_applicable
+              comparison_status=not_applicable
+              comparison_applicable=false
+              error_type=""
+              policy_findings_count=0
+              new_findings=0
+              existing_findings=0
+              new_findings_json=0
+              existing_findings_json=0
+            fi
+          fi
+
+          if [[ "$status" != "clean" \
+             && "$status" != "findings" \
+             && "$status" != "not_applicable" ]]; then
             printf '[]\n' > "$out_dir/new-findings.json" || exit 1
             printf '[]\n' > "$out_dir/existing-findings.json" || exit 1
           fi
@@ -1706,12 +1763,14 @@ jobs:
             echo "base_scan_status=$base_scan_status"
           } >> "$GITHUB_OUTPUT"
 
-          if [[ "$status" != "clean" && "$status" != "findings" \
-             && "$dependency_source_disappeared" != "true" ]]; then
+          if [[ "$status" != "clean" \
+            && "$status" != "findings" \
+            && "$status" != "not_applicable" \
+            && "$dependency_source_disappeared" != "true" ]]; then
             echo "::error::OSV scan did not complete successfully (${error_type})."
             exit 1
           fi
-
+          
           echo "OSV-Scanner finished: status=${status}, new findings=${new_findings}, existing findings=${existing_findings}."
 
       - name: Upload sanitized OSV scan results
@@ -1976,16 +2035,25 @@ jobs:
                 pathToFileURL(process.env.HADOLINT_SCANNER).href
               );
 
-              const findings = await runHadolintScan(process.env.CONSUMER_DIR);
+              const { foundDockerfiles, findings } = await runHadolintScan(process.env.CONSUMER_DIR);
 
               if (!Array.isArray(findings)) {
                 throw new Error("Scanner result is not an array.");
+              }
+              
+              if (typeof foundDockerfiles !== "boolean") {
+                throw new Error("Scanner result does not include foundDockerfiles boolean.");
               }
 
               await writeFile(
                 process.env.FINDINGS_OUTPUT,
                 `${JSON.stringify(findings, null, 2)}\n`,
                 "utf8",
+              );
+
+              await appendFile(
+                process.env.github_output,
+                `found_dockerfiles=${foundDockerfiles}\n`,
               );
             } catch {
               process.exitCode = 1;
@@ -2037,6 +2105,7 @@ jobs:
           FINDINGS_VALIDATION_OUTCOME: ${{ steps.validate_findings.outcome }}
           EVENT_NAME: ${{ github.event_name }}
           COMMIT_SHA: ${{ github.sha }}
+          FOUND_DOCKERFILES: ${{ steps.scan.outputs.found_dockerfiles }}
         run: |
           set -uo pipefail
 
@@ -2076,7 +2145,11 @@ jobs:
             if [[ "$findings" -gt 0 ]]; then
               status=findings
             else
+              if [[ "$foundDockerfiles" != "true" ]]; then
+                status=not_applicable
+              else
               status=clean
+              fi
             fi
           fi
 
@@ -2564,34 +2637,53 @@ jobs:
                     ($osv.status == "clean" or $osv.status == "findings")
                     and $osv.scan_status == "success"
                     and $osv.comparison_status == "success"
+                    and $osv.current_scan_status == "success"
+                    and (
+                      $osv.exit_code == 0
+                      or $osv.exit_code == 1
+                    )
                     and (
                       (
-                        ($osv.exit_code == 0 or $osv.exit_code == 1)
-                        and
-                        (
+                        $osv.base_scan_status == "success"
+                        and (
                           $osv.base_exit_code == 0
                           or $osv.base_exit_code == 1
-                          or $osv.base_exit_code == 128
                         )
                       )
                       or
                       (
-                        $osv.exit_code == 128
+                        $osv.base_scan_status == "not_applicable"
                         and $osv.base_exit_code == 128
                       )
                     )
                   )
                 else
-                  (
-                    ($osv.status == "clean" or $osv.status == "findings")
-                    and $osv.scan_status == "success"
-                    and $osv.comparison_status == "not_applicable"
-                    and (
-                      $osv.exit_code == 0
-                      or $osv.exit_code == 1
-                      or $osv.exit_code == 128
+                  if $osv.status == "not_applicable" then
+                    (
+                      $osv.scan_status == "not_applicable"
+                      and $osv.comparison_status == "not_applicable"
+                      and $osv.current_scan_status == "not_applicable"
+                      and $osv.base_scan_status == "not_applicable"
+                      and $osv.exit_code == 128
+                      and (
+                        $osv.base_exit_code == null
+                        or $osv.base_exit_code == 128
+                      )
                     )
-                  )
+                  else
+                    (
+                      ($osv.status == "clean" or $osv.status == "findings")
+                      and $osv.scan_status == "success"
+                      and $osv.comparison_status == "not_applicable"
+                      and $osv.current_scan_status == "success"
+                      and $osv.base_scan_status == "not_applicable"
+                      and (
+                        $osv.exit_code == 0
+                        or $osv.exit_code == 1
+                      )
+                      and $osv.base_exit_code == null
+                    )
+                  end
                 end
               ) as $osv_valid
 
@@ -2625,6 +2717,7 @@ jobs:
                     | select(
                         $status != "clean"
                         and $status != "findings"
+                        and $status != "not_applicable"
                       )
                     | {
                         code: "scanner_status_invalid",
