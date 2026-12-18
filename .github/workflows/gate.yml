@@ -2249,8 +2249,8 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify trusted apply exceptions script
-        id: verify_script
+      - name: Verify trusted gate scripts
+        id: verify_scripts
         env:
           PROVIDER_REPO: ${{ job.workflow_repository }}
           PROVIDER_SHA: ${{ job.workflow_sha }}
@@ -2258,7 +2258,6 @@ jobs:
           set -euo pipefail
 
           provider="$GITHUB_WORKSPACE/.gate-provider"
-          script="cli/src/exceptions/apply-exceptions.js"
 
           die() {
             echo "::error::$1"
@@ -2283,8 +2282,22 @@ jobs:
           [[ "$head" == "$PROVIDER_SHA" ]] \
             || die "The provider checkout is not at the expected workflow commit."
 
-          entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
-            || die "Could not verify trusted apply exceptions script."
+          for script in \
+            cli/src/exceptions/apply-exceptions.js \
+            cli/src/report/write-summary.js; do
+            entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
+              || die "Could not verify trusted script: $script"
+
+            metadata="${entry%%$'\t'*}"
+            read -r mode object_type _ <<< "$metadata"
+
+            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
+              || [[ "$object_type" != "blob" ]] \
+              || [[ ! -f "$provider/$script" || -L "$provider/$script" ]] \
+              || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$script"; then
+              die "Trusted script is missing or invalid: $script"
+            fi
+          done
 
           metadata="${entry%%$'\t'*}"
           read -r mode object_type _ <<< "$metadata"
@@ -2302,7 +2315,7 @@ jobs:
             steps.provider_identity.outcome == 'success' &&
             steps.provider.outcome == 'success' &&
             steps.trusted_exceptions.outcome == 'success' &&
-            steps.verify_script.outcome == 'success'
+            steps.verify_scripts.outcome == 'success'
         env:
           SECRETS_DOWNLOAD: ${{ steps.download_secrets.outcome }}
           SAST_DOWNLOAD: ${{ steps.download_sast.outcome }}
@@ -2653,15 +2666,42 @@ jobs:
                 ]
               ) as $violations
 
+            | (
+                if ($violations | length) == 0 then
+                  [
+                    ["medium"][] as $severity
+                    | ($report.summary.by_severity[$severity] // 0) as $actual
+                    | select($actual >= 1)
+                    | {
+                        code: "severity_warning",
+                        severity: $severity,
+                        actual: $actual,
+                        maximum: $thresholds[$severity],
+                        message: (
+                          $severity
+                          + " findings: "
+                          + ($actual | tostring)
+                          + " (the policy blocks at more than "
+                          + ($thresholds[$severity] | tostring)
+                          + ")"
+                        )
+                      }
+                  ]
+                else
+                  []
+                end
+              ) as $warnings
+
             | {
                 decision: (
-                  if ($violations | length) == 0
-                  then "PASS"
-                  else "BLOCK"
+                  if ($violations | length) > 0 then "BLOCK"
+                  elif ($warnings | length) > 0 then "WARN"
+                  else "PASS"
                   end
                 ),
                 thresholds: $thresholds,
-                violations: $violations
+                violations: $violations,
+                warnings: $warnings
               }
             ' > "$POLICY_FILE"
 
@@ -2687,6 +2727,19 @@ jobs:
 
           echo "Final status report:"
           jq . "$STATUS_FILE"
+
+      - name: Write gate summary
+        id: gate_summary
+        if: always() && steps.provider.outcome == 'success' && steps.verify_scripts.outcome == 'success'
+        continue-on-error: true
+        env:
+          STATUS_FILE: ${{ runner.temp }}/gate-output/status.json
+          FINDINGS_FILE: ${{ runner.temp }}/gate-output/findings.json
+          SUPPRESSED_FILE: ${{ runner.temp }}/gate-output/suppressed.json
+        run: |
+          set -uo pipefail
+          node "$GITHUB_WORKSPACE/.gate-provider/cli/src/report/write-summary.js" \
+            "$STATUS_FILE" "$FINDINGS_FILE" "$SUPPRESSED_FILE"
 
       - name: Upload aggregation results
         id: upload
@@ -2745,6 +2798,11 @@ jobs:
               echo "::error::Security policy blocked this run."
               jq '.policy.violations' "$STATUS_FILE"
               exit 1
+              ;;
+            WARN)
+              echo "::warning::Security policy passed with warnings."
+              jq '.policy.warnings' "$STATUS_FILE"
+              exit 0
               ;;
             *)
               echo "::error::Missing or invalid policy decision: '$DECISION'."

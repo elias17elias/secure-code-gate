@@ -457,6 +457,7 @@ async function main() {
 
         if (!diffLinesByFile.has(file)) {
             stats.invalidFiles++;
+            skipped.push({ item: target.item, reason: "file not in PR" });
             console.log(`Skipping file not present in PR: ${file}`);
             continue;
         }
@@ -467,6 +468,7 @@ async function main() {
         // In that case we cannot safely establish a valid comment position.
         if (!validLines || !validLines.has(line)) {
             stats.outsideDiff++;
+            skipped.push({ item: target.item, reason: "line not in PR diff" });
             console.log(
                 `Skipping finding outside available PR diff: ${file}:${line}`
             );
@@ -474,6 +476,7 @@ async function main() {
         }
         if (stats.posted >= MAX_POSTED_COMMENTS) {
             stats.skippedLimit++;
+            skipped.push({ item: target.item, reason: "comment limit reached" });
             continue;
         }
         try {
@@ -491,12 +494,7 @@ async function main() {
             console.log(`Posted inline comment: ${file}:${line}`);
         } catch (error) {
             stats.failed++;
-            if (stats.skippedLimit > 0) {
-                console.log(
-                    `::warning::${stats.skippedLimit} finding(s) were not commented on ` +
-                    `(limit: ${MAX_POSTED_COMMENTS}). See the gate report for all findings.`
-                );
-            }
+
             console.log(
                 `::warning::Could not post comment on ${file}:${line}: ` +
                 error.message.split("\n")[0]
@@ -506,6 +504,12 @@ async function main() {
 
     console.log("\nPR inline comment summary:");
     console.log(JSON.stringify(stats, null, 2));
+    if (stats.skippedLimit > 0) {
+        console.log(
+            `::warning::${stats.skippedLimit} finding(s) were not commented on ` +
+            `(limit: ${MAX_POSTED_COMMENTS}). See the gate report for all findings.`
+        );
+    }
     appendSummary(skipped);
 
     if (stats.failed > 0) {
