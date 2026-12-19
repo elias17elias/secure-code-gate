@@ -122,7 +122,7 @@ function validateFinding(finding, index) {
   }
 
   const shortDescription =
-    scannerMetadata?.shortDescription ?? scannerMetadata?.["short-description"];
+    scannerMetadata?.short_description ?? scannerMetadata?.["short-description"];
   if (
     shortDescription !== undefined &&
     (typeof shortDescription !== "string" || shortDescription.trim().length === 0)
