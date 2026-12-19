@@ -2027,7 +2027,7 @@ jobs:
           fi
 
           if node --input-type=module -e '
-            import { writeFile } from "node:fs/promises";
+            import { appendFile, writeFile } from "node:fs/promises";
             import { pathToFileURL } from "node:url";
 
             try {
@@ -2052,7 +2052,7 @@ jobs:
               );
 
               await appendFile(
-                process.env.github_output,
+                process.env.GITHUB_OUTPUT,
                 `found_dockerfiles=${foundDockerfiles}\n`,
               );
             } catch {
