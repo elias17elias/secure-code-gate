@@ -18,7 +18,7 @@ const validFinding = (overrides = {}) => ({
     metadata: {
       cwe: ["CWE-918"],
       confidence: "HIGH",
-      shortDescription: "Server-side request forgery",
+      short_description: "Server-side request forgery",
     },
     lines: "sensitive source line",
   },
@@ -161,7 +161,7 @@ test("rejects malformed optional metadata rather than dropping it silently", () 
     "not-an-object",
     { cwe: [918] },
     { confidence: 1 },
-    { shortDescription: 12 },
+    { short_description: 12 },
   ]) {
     assertInvalid(
       {
