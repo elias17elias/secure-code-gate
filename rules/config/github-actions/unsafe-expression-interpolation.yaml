@@ -9,6 +9,7 @@ rules:
       into a shell script. Pass the value through an environment
       variable instead.
     metadata:
+      short_description: Untrusted GitHub Actions context data is interpolated directly into a shell script.
       category: security
       technology:
         - github-actions

@@ -8,6 +8,7 @@ rules:
       Untrusted HTTP request data reaches a child_process command executed by a
       shell. Avoid building commands from request data and disable shell execution.
     metadata:
+      short_description: Untrusted HTTP request data reaches a child_process command executed by a shell.
       category: security
       cwe:
         - "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"

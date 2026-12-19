@@ -6,6 +6,7 @@ rules:
     severity: WARNING
     message: "Cookie security configuration requires review. Check httpOnly, secure, and sameSite attributes."
     metadata:
+      short_description: Cookie security configuration requires review.
       category: security
       cwe:
         - "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"

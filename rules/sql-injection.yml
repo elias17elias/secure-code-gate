@@ -10,6 +10,7 @@ rules:
       parameterization. Use a parameterized query instead of constructing SQL
       with user input.
     metadata:
+      short_description: potential SQL injection vulnerability.
       category: security
       cwe:
         - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"

@@ -6,6 +6,7 @@ rules:
     severity: WARNING
     message: "Permissive CORS configuration requires review."
     metadata:
+      short_description: Permissive CORS configuration requires review.
       category: security
       cwe:
         - "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"

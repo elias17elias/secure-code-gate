@@ -9,6 +9,7 @@ rules:
       Version tags and branch references are mutable and can change
       without notice.
     metadata:
+      short_description: GitHub Actions must be pinned to a full 40-character commit SHA.
       category: security
       technology:
         - github-actions
