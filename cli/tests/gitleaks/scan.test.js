@@ -288,31 +288,3 @@ test("reports cleanup failure when scanning succeeds", async () => {
   });
   assert.equal(calls.rm.length, 1);
 });
-
-test("the CLI prints normalized JSON and sets the findings exit code", async () => {
-  const { dependencies } = createHarness({
-    reportContent: findingReport,
-    scannerExitCode: 2,
-  });
-  let output = "";
-  let exitCode;
-  const program = createProgram({
-    scanDependencies: dependencies,
-    semgrepScan: async () => [],
-    osvScan: async () => [],
-    hadolintScan: async () => ({
-      foundDockerfiles: true,
-      findings: [],
-    }),
-    stdout: { write: (text) => (output += text) },
-    stderr: { write: () => { } },
-    setExitCode: (code) => {
-      exitCode = code;
-    },
-  });
-
-  await program.parseAsync(["scan"], { from: "user" });
-
-  assert.equal(exitCode, 2);
-  assert.equal(JSON.parse(output)[0].ruleId, "generic-api-key");
-});

@@ -54,7 +54,7 @@ function normalizeRepoPath(value) {
  * and the final object is a regular file. A missing file/directory means no
  * exceptions; symlinks and other unexpected filesystem objects fail closed.
  */
-async function readTrustedExceptionFile(filePath) {
+export async function readTrustedFile(filePath, label = "Exceptions") {
   const absolute = resolve(filePath);
   const root = parse(absolute).root;
   const components = absolute.slice(root.length).split(sep).filter(Boolean);
@@ -73,7 +73,7 @@ async function readTrustedExceptionFile(filePath) {
 
     if (stat.isSymbolicLink()) {
       throw new ExceptionConfigError(
-        `Exceptions path contains a symbolic link: ${current}`,
+        `${label} path contains a symbolic link: ${current}`,
       );
     }
 
@@ -82,8 +82,8 @@ async function readTrustedExceptionFile(filePath) {
     if (isLast ? !stat.isFile() : !stat.isDirectory()) {
       throw new ExceptionConfigError(
         isLast
-          ? "Exceptions path must point to a regular file."
-          : `Exceptions path component is not a directory: ${current}`,
+          ? `${label} path must point to a regular file.`
+          : `${label} path component is not a directory: ${current}`,
       );
     }
   }
@@ -319,7 +319,7 @@ async function main([
   }
 
   let exceptions = [];
-  const exceptionText = await readTrustedExceptionFile(exceptionsPath);
+  const exceptionText = await readTrustedFile(exceptionsPath);
 
   if (exceptionText !== null) {
     exceptions = validateExceptions(JSON.parse(exceptionText));

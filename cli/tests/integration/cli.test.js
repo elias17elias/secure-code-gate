@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { createProgram } from "../../src/cli.js";
-import { GitleaksScanError } from "../../src/gitleaks/scan.js";
 import { SemgrepScanError } from "../../src/semgrep/scan.js";
-import { OSVScanError } from "../../src/osv/scan.js";
-import { HadolintScanError } from "../../src/hadolint/scan.js";
 
 const gitleaksFinding = {
   tool: "gitleaks",
@@ -66,265 +66,106 @@ const hadolintFinding = {
   metadata: { column: 1 },
 };
 
-async function runCli({
-  gitleaksScan = async () => [],
-  semgrepScan = async () => [],
-  osvScan = async () => [],
-  hadolintScan = async () => ({
-    foundDockerfiles: false,
-    findings: [],
-  }),
-  source = "./source",
-} = {}) {
+async function runCli({ config = {}, ...scans } = {}) {
+  const source = await mkdtemp(join(tmpdir(), "gate-cli-"));
   let output = "";
   let errorOutput = "";
   let exitCode;
-  const program = createProgram({
-    gitleaksScan,
-    semgrepScan,
-    osvScan,
-    hadolintScan,
-    stdout: { write: (text) => (output += text) },
-    stderr: { write: (text) => (errorOutput += text) },
-    setExitCode: (code) => {
-      exitCode = code;
-    },
-  });
-
-  await program.parseAsync(["scan", "--source", source], { from: "user" });
-  return {
-    output,
-    errorOutput,
-    exitCode,
-    findings: output ? JSON.parse(output) : undefined,
-  };
+  try {
+    await mkdir(join(source, ".security-gate"));
+    for (const [name, text] of Object.entries(config)) {
+      await writeFile(join(source, ".security-gate", name), text);
+    }
+    const program = createProgram({
+      gitleaksScan: async () => [],
+      semgrepScan: async () => [],
+      osvScan: async () => [],
+      hadolintScan: async () => ({ foundDockerfiles: false, findings: [] }),
+      ...scans,
+      stdout: { write: (text) => (output += text) },
+      stderr: { write: (text) => (errorOutput += text) },
+      setExitCode: (code) => { exitCode = code; },
+    });
+    await program.parseAsync(["scan", "--source", source], { from: "user" });
+    const findings = await readFile(join(source, ".security-gate-report", "findings.json"), "utf8")
+      .then(JSON.parse, () => undefined);
+    return { output, errorOutput, exitCode, findings };
+  } finally {
+    await rm(source, { recursive: true, force: true });
+  }
 }
 
-test("returns an empty array and exit code 0 when all scanners are clean", async () => {
-  const calls = [];
-  const result = await runCli({
-    gitleaksScan: async (source) => {
-      calls.push(["gitleaks", source]);
-      return [];
-    },
-    semgrepScan: async (source) => {
-      calls.push(["semgrep", source]);
-      return [];
-    },
-    osvScan: async (source) => {
-      calls.push(["osv", source]);
-      return [];
-    },
-    hadolintScan: async (source) => {
-      calls.push(["hadolint", source]);
-      return { foundDockerfiles: true, findings: [] };
-    },
-  });
+const semgrep = async (root) => [{ ...semgrepFinding, file: join(root, "src/app.js") }];
 
-  assert.deepEqual(result.findings, []);
+test("passes a clean source", async () => {
+  const result = await runCli();
+  assert.match(result.output, /gitleaks +clean +0/);
+  assert.match(result.output, /hadolint +not_applicable +0/);
+  assert.match(result.output, /Policy decision: PASS/);
   assert.equal(result.exitCode, 0);
-  assert.deepEqual(calls, [
-    ["gitleaks", "./source"],
-    ["semgrep", "./source"],
-    ["osv", "./source"],
-    ["hadolint", "./source"],
-  ]);
+  assert.deepEqual(result.findings, []);
 });
 
-test("starts all scans before waiting for any result", async () => {
-  let semgrepStarted = false;
-  let osvStarted = false;
-  let hadolintStarted = false;
+test("blocks a high finding and writes it with a relative path", async () => {
+  const result = await runCli({ semgrepScan: semgrep });
+  assert.match(result.output, /semgrep +findings +1/);
+  assert.match(result.output, /Policy decision: BLOCK/);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.findings[0].file, "src/app.js");
+});
+
+test("warns on a medium finding", async () => {
   const result = await runCli({
-    gitleaksScan: async () => {
-      await Promise.resolve();
-      assert.equal(semgrepStarted, true);
-      assert.equal(osvStarted, true);
-      return [gitleaksFinding];
-    },
-    semgrepScan: async () => {
-      semgrepStarted = true;
-      return [semgrepFinding];
-    },
-    osvScan: async () => {
-      osvStarted = true;
-      return [osvFinding];
-    },
-    hadolintScan: async () => {
-      hadolintStarted = true;
-      return { foundDockerfiles: true, findings: [hadolintFinding] };
-    },
-  });
-
-  assert.deepEqual(result.findings, [
-    gitleaksFinding,
-    semgrepFinding,
-    osvFinding,
-    hadolintFinding,
-  ]);
-  assert.equal(result.exitCode, 2);
-  assert.equal(hadolintStarted, true);
-});
-
-test("returns exit code 2 for Gitleaks-only findings", async () => {
-  const result = await runCli({ gitleaksScan: async () => [gitleaksFinding] });
-
-  assert.deepEqual(result.findings, [gitleaksFinding]);
-  assert.equal(result.findings[0].tool, "gitleaks");
-  assert.equal(result.exitCode, 2);
-});
-
-test("returns exit code 2 for Semgrep-only findings", async () => {
-  const result = await runCli({ semgrepScan: async () => [semgrepFinding] });
-
-  assert.deepEqual(result.findings, [semgrepFinding]);
-  assert.equal(result.findings[0].tool, "semgrep");
-  assert.equal(result.exitCode, 2);
-});
-
-test("returns exit code 2 for OSV-only findings with a null line", async () => {
-  const result = await runCli({ osvScan: async () => [osvFinding] });
-
-  assert.deepEqual(result.findings, [osvFinding]);
-  assert.equal(result.findings[0].line, null);
-  assert.equal(result.exitCode, 2);
-});
-
-test("returns exit code 2 for Hadolint-only findings", async () => {
-  const result = await runCli({ hadolintScan: async () => ({ foundDockerfiles: true, findings: [hadolintFinding] }) });
-
-  assert.deepEqual(result.findings, [hadolintFinding]);
-  assert.equal(result.exitCode, 2);
-});
-
-test("concatenates findings in scanner order without reshaping", async () => {
-  const result = await runCli({
-    gitleaksScan: async () => [gitleaksFinding],
-    semgrepScan: async () => [semgrepFinding],
-    osvScan: async () => [osvFinding],
     hadolintScan: async () => ({ foundDockerfiles: true, findings: [hadolintFinding] }),
   });
+  assert.match(result.output, /Policy decision: WARN/);
+  assert.equal(result.exitCode, 0);
+});
 
-  assert.deepEqual(result.findings, [
-    gitleaksFinding,
-    semgrepFinding,
-    osvFinding,
-    hadolintFinding,
-  ]);
+test("applies policy.yml over the defaults", async () => {
+  const result = await runCli({
+    semgrepScan: semgrep,
+    config: { "policy.yml": "thresholds:\n  high: 1\n" },
+  });
+  assert.match(result.output, /Policy decision: PASS/);
+});
+
+test("applies an exception to an absolute scanner path", async () => {
+  const expires = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+  const exception = {
+    id: "EX-1", tool: "semgrep", rule: semgrepFinding.ruleId, file: "src/app.js",
+    reason: "Accepted risk for this test case", owner: "me", expires,
+  };
+  const result = await runCli({
+    semgrepScan: semgrep,
+    config: { "exceptions.json": JSON.stringify({ exceptions: [exception] }) },
+  });
+  assert.match(result.output, /semgrep +clean +0/);
+  assert.deepEqual(result.findings, []);
+});
+
+test("an invalid policy stops the run", async () => {
+  const result = await runCli({ config: { "policy.yml": "thresholds:\n  high: -1\n" } });
   assert.equal(result.exitCode, 2);
-  for (const finding of result.findings) {
-    assert.deepEqual(Object.keys(finding), [
-      "tool",
-      "ruleId",
-      "severity",
-      "originalSeverity",
-      "title",
-      "message",
-      "file",
-      "line",
-      "metadata",
-    ]);
-  }
-});
-
-test("waits for all scans and emits no partial findings when Gitleaks fails", async () => {
-  let semgrepCalled = false;
-  let osvCalled = false;
-  const result = await runCli({
-    gitleaksScan: async () => {
-      await Promise.resolve();
-      throw new GitleaksScanError("Gitleaks failed safely.");
-    },
-    semgrepScan: async () => {
-      semgrepCalled = true;
-      await Promise.resolve();
-      return [semgrepFinding];
-    },
-    osvScan: async () => {
-      osvCalled = true;
-      return [osvFinding];
-    },
-  });
-
   assert.equal(result.output, "");
-  assert.equal(result.exitCode, 1);
-  assert.match(result.errorOutput, /Gitleaks failed safely/);
-  assert.equal(semgrepCalled, true);
-  assert.equal(osvCalled, true);
 });
 
-test("fails and emits no partial findings when Semgrep fails", async () => {
+test("a failed scanner blocks and keeps the other results", async () => {
   const result = await runCli({
     gitleaksScan: async () => [gitleaksFinding],
-    semgrepScan: async () => {
-      throw new SemgrepScanError("Semgrep failed safely.");
-    },
+    semgrepScan: async () => { throw new SemgrepScanError("Semgrep failed safely."); },
   });
-  assert.equal(result.output, "");
-  assert.equal(result.exitCode, 1);
+  assert.match(result.output, /semgrep +error +-/);
+  assert.match(result.output, /Policy decision: BLOCK/);
   assert.match(result.errorOutput, /Semgrep failed safely/);
-});
-
-test("fails and emits no partial findings when OSV-Scanner fails", async () => {
-  const result = await runCli({
-    gitleaksScan: async () => [gitleaksFinding],
-    semgrepScan: async () => [semgrepFinding],
-    osvScan: async () => {
-      throw new OSVScanError("OSV-Scanner failed safely.");
-    },
-  });
-
-  assert.equal(result.output, "");
-  assert.equal(result.exitCode, 1);
-  assert.match(result.errorOutput, /OSV-Scanner failed safely/);
-});
-
-test("fails and emits no partial findings when Hadolint fails", async () => {
-  const result = await runCli({
-    gitleaksScan: async () => [gitleaksFinding],
-    hadolintScan: async () => {
-      throw new HadolintScanError("Hadolint failed safely.");
-    },
-  });
-
-  assert.equal(result.output, "");
-  assert.equal(result.exitCode, 1);
-  assert.match(result.errorOutput, /Hadolint failed safely/);
-});
-
-test("returns an error without partial findings when all scanners fail", async () => {
-  const calls = [];
-  const result = await runCli({
-    gitleaksScan: async () => {
-      calls.push("gitleaks");
-      throw new GitleaksScanError("Gitleaks failed safely.");
-    },
-    semgrepScan: async () => {
-      calls.push("semgrep");
-      throw new SemgrepScanError("Semgrep failed safely.");
-    },
-    osvScan: async () => {
-      calls.push("osv");
-      throw new OSVScanError("OSV-Scanner failed safely.");
-    },
-  });
-
-  assert.deepEqual(calls, ["gitleaks", "semgrep", "osv"]);
-  assert.equal(result.output, "");
-  assert.equal(result.findings, undefined);
-  assert.equal(result.exitCode, 1);
-  assert.match(result.errorOutput, /Gitleaks failed safely/);
+  assert.equal(result.exitCode, 2);
+  assert.equal(result.findings.length, 1);
 });
 
 test("hides unexpected scanner exception details", async () => {
   const result = await runCli({
-    semgrepScan: async () => {
-      throw new Error("DO_NOT_PRINT_SENSITIVE_ERROR");
-    },
+    osvScan: async () => { throw new Error("DO_NOT_PRINT_SENSITIVE_ERROR"); },
   });
-
-  assert.equal(result.output, "");
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.errorOutput.includes("DO_NOT_PRINT_SENSITIVE_ERROR"), false);
-  assert.match(result.errorOutput, /Security scan failed/);
+  assert.doesNotMatch(result.errorOutput, /DO_NOT_PRINT/);
+  assert.equal(result.exitCode, 2);
 });

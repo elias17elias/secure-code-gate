@@ -2919,7 +2919,9 @@ jobs:
 
           for script in \
             cli/src/exceptions/apply-exceptions.js \
-            cli/src/report/write-summary.js; do
+            cli/src/report/write-summary.js\
+            cli/src/policy/policy.js \
+            cli/src/policy/evaluate-file.js \; do
             entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
               || die "Could not verify trusted script: $script"
 
@@ -3171,26 +3173,35 @@ jobs:
         if: always() && steps.aggregate.outcome == 'success'
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           AGGREGATION_FILE: ${{ runner.temp }}/gate-output/aggregation.json
+          FINDINGS_FILE: ${{ runner.temp }}/gate-output/findings.json
           POLICY_FILE: ${{ runner.temp }}/gate-output/policy.json
         run: |
           set -euo pipefail
 
-          jq -n \
-            --slurpfile input "$AGGREGATION_FILE" \
-            --arg event "$EVENT_NAME" \
-            '
-            $input[0] as $report
-            | {
-                critical: 0,
-                high: 0,
-                medium: 5,
-                low: 10,
-                unknown: 0,
-                info: 20
-              } as $thresholds
+          security_dir="$GITHUB_WORKSPACE/.gate-trusted/.security-gate"
+          policy_yml="$security_dir/policy.yml"
+          policy_json="$RUNNER_TEMP/gate-policy.json"
+          osv_violations="$RUNNER_TEMP/gate-osv-violations.json"
+          rm -f -- "$policy_json" "$osv_violations"
 
+          if [[ -L "$security_dir" || -L "$policy_yml" ]] \
+             || [[ -e "$policy_yml" && ! -f "$policy_yml" ]]; then
+            echo "::error::The policy file must be a regular file."
+            exit 1
+          fi
+          if [[ -f "$policy_yml" ]]; then
+            echo "Using policy.yml from the trusted base checkout."
+            if ! yq -o=json '.' "$policy_yml" > "$policy_json" 2>/dev/null; then
+              echo "::error::The policy file could not be parsed."
+              exit 1
+            fi
+          else
+            echo "No policy.yml in the trusted base checkout; using the defaults."
+          fi
+
+          jq -n --slurpfile input "$AGGREGATION_FILE" '
+            $input[0] as $report
             | ($report.scanners["osv-scanner"] // {}) as $osv
 
             | (
@@ -3248,53 +3259,8 @@ jobs:
                   end
                 end
               ) as $osv_valid
-
-            | (
-                [
-                  (
-                    ["critical", "high", "medium", "low", "unknown", "info"][]
-                    as $severity
-                    | ($report.summary.by_severity[$severity] // 0) as $actual
-                    | $thresholds[$severity] as $maximum
-                    | select($actual > $maximum)
-                    | {
-                        code: "severity_threshold_exceeded",
-                        severity: $severity,
-                        actual: $actual,
-                        maximum: $maximum,
-                        message: (
-                          $severity
-                          + " findings: "
-                          + ($actual | tostring)
-                          + " exceeds the allowed maximum of "
-                          + ($maximum | tostring)
-                        )
-                      }
-                  ),
-
-                  (
-                    ["gitleaks", "semgrep", "hadolint"][]
-                    as $scanner
-                    | ($report.scanners[$scanner].status // "missing") as $status
-                    | select(
-                        $status != "clean"
-                        and $status != "findings"
-                        and $status != "not_applicable"
-                      )
-                    | {
-                        code: "scanner_status_invalid",
-                        scanner: $scanner,
-                        status: $status,
-                        message: (
-                          $scanner
-                          + " has an unacceptable status: "
-                          + $status
-                        )
-                      }
-                  ),
-
-                  (
-                    select($osv_valid == false)
+            | [
+                select($osv_valid == false)
                     | {
                         code: "osv_status_invalid",
                         scanner: "osv-scanner",
@@ -3317,52 +3283,15 @@ jobs:
                           end
                         )
                       }
-                  )
-                ]
-              ) as $violations
+              ]
+          ' > "$osv_violations"
 
-            | (
-                if ($violations | length) == 0 then
-                  [
-                    ["medium"][] as $severity
-                    | ($report.summary.by_severity[$severity] // 0) as $actual
-                    | select($actual >= 1)
-                    | {
-                        code: "severity_warning",
-                        severity: $severity,
-                        actual: $actual,
-                        maximum: $thresholds[$severity],
-                        message: (
-                          $severity
-                          + " findings: "
-                          + ($actual | tostring)
-                          + " (the policy blocks at more than "
-                          + ($thresholds[$severity] | tostring)
-                          + ")"
-                        )
-                      }
-                  ]
-                else
-                  []
-                end
-              ) as $warnings
-
-            | {
-                decision: (
-                  if ($violations | length) > 0 then "BLOCK"
-                  elif ($warnings | length) > 0 then "WARN"
-                  else "PASS"
-                  end
-                ),
-                thresholds: $thresholds,
-                violations: $violations,
-                warnings: $warnings
-              }
-            ' > "$POLICY_FILE"
+          node "$GITHUB_WORKSPACE/.gate-provider/cli/src/policy/evaluate-file.js" \
+            "$policy_json" "$AGGREGATION_FILE" "$FINDINGS_FILE" \
+            "$osv_violations" "$POLICY_FILE"
 
           echo "Policy evaluation:"
           jq . "$POLICY_FILE"
-
       - name: Create final status report
         id: final_status
         if: always() && steps.aggregate.outcome == 'success' && steps.policy.outcome == 'success'
