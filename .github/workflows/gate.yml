@@ -2699,6 +2699,10 @@ jobs:
             && "$BASE_FOUND_DOCKERFILES" != "true" ]]; then
             base_scan_status=not_applicable
           fi
+          if [[ "$status" != "error" && "$FOUND_DOCKERFILES" != "true" ]]; then
+            current_scan_status=not_applicable
+            comparison_status=not_applicable
+          fi
           if ! jq -n \
             --arg scanner "hadolint" \
             --arg version "$HADOLINT_VERSION" \
