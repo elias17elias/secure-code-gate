@@ -2921,7 +2921,7 @@ jobs:
             cli/src/exceptions/apply-exceptions.js \
             cli/src/report/write-summary.js\
             cli/src/policy/policy.js \
-            cli/src/policy/evaluate-file.js \; do
+            cli/src/policy/evaluate-file.js; do
             entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
               || die "Could not verify trusted script: $script"
 
@@ -2936,15 +2936,6 @@ jobs:
             fi
           done
 
-          metadata="${entry%%$'\t'*}"
-          read -r mode object_type _ <<< "$metadata"
-
-          if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-             || [[ "$object_type" != "blob" ]] \
-             || [[ ! -f "$provider/$script" || -L "$provider/$script" ]] \
-             || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$script"; then
-            die "Trusted apply exceptions script is missing or invalid."
-          fi
       - name: Aggregate scanner reports
         id: aggregate
         if: >-
