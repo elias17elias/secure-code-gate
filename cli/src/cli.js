@@ -42,9 +42,11 @@ async function prepareReport(root) {
   if (!(await lstat(directory)).isDirectory()) {
     throw new Error("The report path is not a directory.");
   }
-  const file = join(directory, "findings.json");
-  await rm(file, { force: true });
-  return file;
+  const findings = join(directory, "findings.json");
+  const suppressed = join(directory, "suppressed.json");
+  await rm(findings, { force: true });
+  await rm(suppressed, { force: true });
+  return { findings, suppressed };
 }
 
 export function createProgram({
@@ -84,7 +86,7 @@ export function createProgram({
         const root = await realpath(resolve(source ?? "."));
         // Configuration errors stop the run before any scanner starts.
         const config = await loadGateConfig(root);
-        const reportFile = await prepareReport(root);
+        const reportFiles = await prepareReport(root);
 
         const scanners = [
           ["gitleaks", async () => ({ findings: await gitleaksScan(root, scanDependencies) })],
@@ -100,7 +102,7 @@ export function createProgram({
         const findings = results
           .flatMap((result) => result.value?.findings ?? [])
           .map((finding) => ({ ...finding, file: toRepoPath(finding.file, root) }));
-        const { active, expired } = applyExceptions(findings, config.exceptions);
+        const { active, suppressed, expired } = applyExceptions(findings, config.exceptions);
         active.sort((a, b) =>
           (SEVERITY_ORDER[a.severity] ?? 5) - (SEVERITY_ORDER[b.severity] ?? 5));
 
@@ -123,13 +125,19 @@ export function createProgram({
           stderr.write(`Exception ${id} has expired and no longer applies.\n`);
         }
 
-        await writeFile(reportFile, `${JSON.stringify(active, null, 2)}\n`, { flag: "wx" });
+        await writeFile(reportFiles.findings, `${JSON.stringify(active, null, 2)}\n`, { flag: "wx" });
+        await writeFile(reportFiles.suppressed, `${JSON.stringify(suppressed, null, 2)}\n`, { flag: "wx" });
 
         const { decision } = evaluatePolicy({
           findings: active, statuses, thresholds: config.thresholds,
         });
         stdout.write(`\nPolicy decision: ${decision}\n`);
         stdout.write(`Findings: ${join(REPORT_DIRECTORY, "findings.json")}\n`);
+        if (suppressed.length > 0) {
+          stdout.write(
+            `Suppressed by exceptions: ${suppressed.length} (${join(REPORT_DIRECTORY, "suppressed.json")})\n`,
+          );
+        }
 
         const failed = Object.values(statuses).includes("error");
         setExitCode(failed ? 2 : decision === "BLOCK" ? 1 : 0);

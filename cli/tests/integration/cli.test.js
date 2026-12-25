@@ -87,9 +87,12 @@ async function runCli({ config = {}, ...scans } = {}) {
       setExitCode: (code) => { exitCode = code; },
     });
     await program.parseAsync(["scan", "--source", source], { from: "user" });
-    const findings = await readFile(join(source, ".security-gate-report", "findings.json"), "utf8")
-      .then(JSON.parse, () => undefined);
-    return { output, errorOutput, exitCode, findings };
+    const readReport = (name) =>
+      readFile(join(source, ".security-gate-report", name), "utf8")
+        .then(JSON.parse, () => undefined);
+    const findings = await readReport("findings.json");
+    const suppressed = await readReport("suppressed.json");
+    return { output, errorOutput, exitCode, findings, suppressed };
   } finally {
     await rm(source, { recursive: true, force: true });
   }
@@ -142,6 +145,9 @@ test("applies an exception to an absolute scanner path", async () => {
   });
   assert.match(result.output, /semgrep +clean +0/);
   assert.deepEqual(result.findings, []);
+  assert.equal(result.suppressed.length, 1);
+  assert.equal(result.suppressed[0].exception.id, "EX-1");
+  assert.equal(result.suppressed[0].file, "src/app.js");
 });
 
 test("an invalid policy stops the run", async () => {
