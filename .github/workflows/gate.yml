@@ -151,7 +151,7 @@ jobs:
 
       - name: Upload scan results
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: secrets-scan
           path: ${{ runner.temp }}/secrets-scan
@@ -497,7 +497,7 @@ jobs:
 
       - name: Upload scan results
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: sast-scan
           path: |
@@ -860,7 +860,7 @@ jobs:
 
       - name: Upload sanitized OSV scan results
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: osv-scan
           path: ${{ runner.temp }}/osv-scan
@@ -1149,7 +1149,7 @@ jobs:
 
       - name: Upload sanitized Hadolint scan results
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: hadolint-scan
           path: |
@@ -1364,7 +1364,7 @@ jobs:
       - name: Upload aggregation results
         id: upload
         if: always() && steps.aggregate.outcome == 'success' && steps.final_status.outcome == 'success'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: gate-aggregation
           path: |
