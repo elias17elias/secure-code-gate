@@ -106,6 +106,7 @@ jobs:
           echo "Provider workflow: ${PROVIDER_REPO}@${PROVIDER_SHA}"
 
       - name: Check out provider repository at the workflow commit
+        id: provider
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: ${{ job.workflow_repository }}
@@ -114,57 +115,29 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Load trusted Gitleaks config from the provider commit
+      - name: Verify trusted gate scripts directory
+        id: gate_scripts
+        if: always() && steps.provider.outcome == 'success'
         env:
           PROVIDER_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
 
-          provider=".gate-provider"
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          head=$(git -C "$provider" rev-parse HEAD)
+          changes=$(git -C "$provider" status --porcelain --untracked-files=all --ignored -- .github)
+          links=$(find "$provider/.github" -type l -print -quit)
 
-          die() {
-            echo "::error::$1"
+          if [[ "$head" != "$PROVIDER_SHA" || -L "$provider/.github" \
+             || ! -d "$provider/.github/scripts" || -n "$changes" || -n "$links" ]]; then
+            echo "::error::The trusted gate scripts are missing or were modified."
             exit 1
-          }
-
-          if [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            die "Invalid provider commit."
           fi
 
-          # The checkout must be exactly the commit that contains this workflow.
-          if ! head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
-             || [[ "$head" != "$PROVIDER_SHA" ]]; then
-            die "The provider checkout is not at the expected workflow commit."
-          fi
-
-          # Both files are required. Read them from the commit's tree, not from
-          # the working directory, and accept regular files only (no symlinks).
-          for name in .gitleaks.toml .gitleaksignore; do
-            if ! entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$name" 2>/dev/null); then
-              die "Could not read ${name} from the provider repository."
-            fi
-            mode="${entry%% *}"
-            if [[ "$mode" != "100644" && "$mode" != "100755" ]]; then
-              die "Required file ${name} is missing or is not a regular file in the provider repository at ${PROVIDER_SHA}."
-            fi
-          done
-
-          if ! git -C "$provider" show "${PROVIDER_SHA}:.gitleaks.toml" > "$RUNNER_TEMP/gitleaks.toml"; then
-            die "Could not retrieve .gitleaks.toml from the provider repository."
-          fi
-          if ! git -C "$provider" show "${PROVIDER_SHA}:.gitleaksignore" > "$RUNNER_TEMP/gitleaksignore"; then
-            die "Could not retrieve .gitleaksignore from the provider repository."
-          fi
-
-          # An empty rules file would silently scan nothing. The ignore file may be empty.
-          if [[ ! -s "$RUNNER_TEMP/gitleaks.toml" ]]; then
-            die "The provider .gitleaks.toml is empty."
-          fi
-
-          # Defense in depth: remove any scanner config the consumer repository
-          # carries so it can never be auto-discovered. Git-history scanning reads
-          # commits, not the working tree, so this does not change what is scanned.
-          rm -f -- .gitleaks.toml .gitleaksignore
+      - name: Load trusted Gitleaks config from the provider commit
+        env:
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/secrets/load-config.sh"
 
       - name: Scan Git history
         id: scan
@@ -174,113 +147,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INSTALL_STARTED: ${{ steps.install.outputs.started }}
           INSTALL_FINISHED: ${{ steps.install.outputs.finished }}
-        run: |
-          set -uo pipefail
-
-          out_dir="$RUNNER_TEMP/secrets-scan"     # uploaded
-          raw_dir="$RUNNER_TEMP/gitleaks-raw"     # never uploaded, always deleted
-          if ! mkdir -p "$out_dir" "$raw_dir"; then
-            echo "::error::Could not create the scan working directories."
-            exit 1
-          fi
-          trap 'rm -rf "$raw_dir"' EXIT
-          raw="$raw_dir/report.json"
-          log="$raw_dir/gitleaks.log"
-
-          code=null   # stays null until Gitleaks has actually run
-          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          write_status() {  # $1 = status, $2 = findings count
-            jq -n \
-              --arg status "$1" --argjson findings "$2" \
-              --arg version "$GITLEAKS_VERSION" --arg range "$SCAN_RANGE" \
-              --arg event "$EVENT_NAME" --arg commit "$GITHUB_SHA" \
-              --argjson exit_code "$code" \
-              --arg install_started "$INSTALL_STARTED" \
-              --arg install_finished "$INSTALL_FINISHED" \
-              --arg scan_started "$scan_started" \
-              --arg scan_finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              '{scanner:"gitleaks", version:$version, status:$status, findings:$findings,
-                exit_code:$exit_code, output_path:"findings.json",
-                install_started:$install_started, install_finished:$install_finished,
-                scan_started:$scan_started, scan_finished:$scan_finished,
-                scan_range:$range, event:$event, commit:$commit}' \
-              > "$out_dir/status.json.tmp" \
-              || { rm -f "$out_dir/status.json.tmp"; return 1; }
-
-            mv -f "$out_dir/status.json.tmp" "$out_dir/status.json" \
-              || { rm -f "$out_dir/status.json.tmp"; return 1; }
-
-            # Outputs are set only after the status record exists on disk.
-            echo "scan_status=$1" >> "$GITHUB_OUTPUT" || return 1
-            echo "findings_count=$2" >> "$GITHUB_OUTPUT" || return 1
-          }
-
-          fail() {
-            rm -f "$out_dir/findings.json"
-            write_status error 0 || echo "::error::Could not write the status record."
-            echo "::error::$1"
-            exit 1
-          }
-
-          # Capture the exit code without letting a non-zero status abort the step.
-          # A command used as an `if` condition never triggers `set -e`, and in the
-          # else branch $? is that command's own exit status.
-          if gitleaks git \
-            --config "$RUNNER_TEMP/gitleaks.toml" \
-            --gitleaks-ignore-path "$RUNNER_TEMP/gitleaksignore" \
-            --ignore-gitleaks-allow \
-            --redact=100 \
-            --exit-code 2 \
-            --log-level error \
-            --no-banner \
-            --report-format json \
-            --report-path "$raw" \
-            --log-opts="$LOG_OPTS" \
-            > "$log" 2>&1; then
-            code=0
-          else
-            code=$?
-          fi
-
-          # 0 = clean, 2 = findings (set by --exit-code 2), anything else
-          # (1, 126, 127, 137, ...) = scanner error.
-          case "$code" in
-            0|2) ;;
-            *)
-              fail "Gitleaks failed with exit code ${code}; $(wc -c < "$log") diagnostic bytes were withheld."
-              ;;
-          esac
-
-          if [[ ! -s "$raw" ]]; then
-            [[ "$code" -eq 2 ]] && fail "Gitleaks reported findings but wrote no report."
-            echo '[]' > "$raw"
-          fi
-
-          # The provider checkout contains the same processor used by the CLI.
-          # Suppress all adapter output so raw report data cannot reach workflow logs.
-          if ! node .gate-provider/cli/src/gitleaks/process-report-file.js \
-            "$raw" "$out_dir/findings.json" > /dev/null 2>&1; then
-            fail "The Gitleaks report failed validation or processing."
-          fi
-
-          if ! count=$(jq 'length' "$out_dir/findings.json" 2>/dev/null) \
-             || [[ ! "$count" =~ ^[0-9]+$ ]]; then
-            fail "Could not count the sanitized findings."
-          fi
-
-          # Exit code and report must agree, otherwise something is wrong.
-          if [[ "$code" -eq 2 && "$count" -eq 0 ]] || [[ "$code" -eq 0 && "$count" -gt 0 ]]; then
-            fail "Gitleaks exit code ${code} does not match ${count} reported findings."
-          fi
-
-          if [[ "$code" -eq 2 ]]; then status="findings"; else status="clean"; fi
-          if ! write_status "$status" "$count"; then
-            rm -f "$out_dir/findings.json" "$out_dir/status.json"
-            echo "::error::Could not write the status record."
-            exit 1
-          fi
-          echo "Gitleaks finished: status=${status}, findings=${count}. Details are in the sanitized artifact only."
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/secrets/scan.sh"
 
       - name: Upload scan results
         if: always()
@@ -375,6 +242,25 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Verify trusted gate scripts directory
+        id: gate_scripts
+        if: always() && steps.provider.outcome == 'success'
+        env:
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          head=$(git -C "$provider" rev-parse HEAD)
+          changes=$(git -C "$provider" status --porcelain --untracked-files=all --ignored -- .github)
+          links=$(find "$provider/.github" -type l -print -quit)
+
+          if [[ "$head" != "$PROVIDER_SHA" || -L "$provider/.github" \
+             || ! -d "$provider/.github/scripts" || -n "$changes" || -n "$links" ]]; then
+            echo "::error::The trusted gate scripts are missing or were modified."
+            exit 1
+          fi
+
       - name: Check out exact comparison base commit
         id: base
         if: steps.resolve_base.outputs.comparison_required == 'true'
@@ -393,142 +279,14 @@ jobs:
           CONSUMER_REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ steps.resolve_base.outputs.base_sha }}
           BASE_DIR: ${{ github.workspace }}/.gate-base
-        run: |
-          set -euo pipefail
-
-          if [[ ! -d "$BASE_DIR" || -L "$BASE_DIR" ]] \
-             || [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The exact comparison base checkout is missing or invalid."
-            exit 1
-          fi
-
-          base_head=$(git -C "$BASE_DIR" rev-parse HEAD 2>/dev/null) \
-            || { echo "::error::Could not verify the comparison base commit."; exit 1; }
-
-          if [[ "$base_head" != "$BASE_SHA" ]]; then
-            echo "::error::The base checkout does not match the requested commit."
-            exit 1
-          fi
-
-          base_remote=$(git -C "$BASE_DIR" remote get-url origin 2>/dev/null) \
-            || { echo "::error::Could not verify the base checkout repository."; exit 1; }
-
-          expected_remote="https://github.com/${CONSUMER_REPOSITORY}"
-          if [[ "$base_remote" != "$expected_remote" ]] \
-             && [[ "$base_remote" != "${expected_remote}.git" ]]; then
-            echo "::error::The base checkout does not match the consumer repository."
-            exit 1
-          fi
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/common/verify-base.sh"
 
       - name: Validate trusted Semgrep rules
         id: rules
         env:
           PROVIDER_REPO: ${{ job.workflow_repository }}
           PROVIDER_SHA: ${{ job.workflow_sha }}
-        run: |
-          set -euo pipefail
-
-          provider="$GITHUB_WORKSPACE/.gate-provider"
-          rules_dir="$provider/rules"
-          die() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          if [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
-             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            die "Invalid provider workflow identity."
-          fi
-
-          if [[ ! -d "$provider" || -L "$provider" ]]; then
-            die "The provider checkout is missing or invalid."
-          fi
-
-          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
-            || die "Could not verify the provider repository identity."
-          expected_remote="https://github.com/${PROVIDER_REPO}"
-          if [[ "$remote_url" != "$expected_remote" ]] \
-             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
-            die "The provider checkout does not match the reusable workflow repository."
-          fi
-
-          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
-            || die "Could not verify the provider checkout commit."
-          if [[ "$head" != "$PROVIDER_SHA" ]]; then
-            die "The provider checkout is not at the expected workflow commit."
-          fi
-
-          if [[ ! -d "$rules_dir" || -L "$rules_dir" ]]; then
-            die "The provider Semgrep rules directory is missing or invalid."
-          fi
-          if find "$rules_dir" -type l -print -quit | grep -q .; then
-            die "The provider Semgrep rules directory contains a symbolic link."
-          fi
-
-          if ! tree_entries=$(git -C "$provider" ls-tree -r "$PROVIDER_SHA" -- rules/ 2>/dev/null); then
-            die "Could not read the Semgrep rules from the provider commit."
-          fi
-
-          committed_rule_count=0
-          while IFS= read -r entry; do
-            [[ -n "$entry" ]] || continue
-            metadata="${entry%%$'\t'*}"
-            rule_path="${entry#*$'\t'}"
-            if [[ "$rule_path" != *.yml && "$rule_path" != *.yaml ]]; then
-              continue
-            fi
-
-            read -r mode object_type object_id <<< "$metadata"
-            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-               || [[ "$object_type" != "blob" ]]; then
-              die "A provider Semgrep rule is not a regular file in the expected commit."
-            fi
-            if [[ ! -f "$provider/$rule_path" || -L "$provider/$rule_path" ]]; then
-              die "A committed Semgrep rule is missing or is not a regular file."
-            fi
-            if [[ ! -s "$provider/$rule_path" ]]; then
-              die "A committed Semgrep rule is empty."
-            fi
-            if ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$rule_path"; then
-              die "A checked-out Semgrep rule differs from the expected provider commit."
-            fi
-            committed_rule_count=$((committed_rule_count + 1))
-          done <<< "$tree_entries"
-
-          if [[ "$committed_rule_count" -eq 0 ]]; then
-            die "The provider commit contains no YAML Semgrep rules."
-          fi
-
-          actual_rule_count=$(find "$rules_dir" -type f \
-            \( -name '*.yml' -o -name '*.yaml' \) -print | wc -l)
-          if [[ "$actual_rule_count" -ne "$committed_rule_count" ]]; then
-            die "The checked-out Semgrep rule files do not match the provider commit."
-          fi
-
-          if ! actual_rule_ids=$(find "$rules_dir" -type f \
-            \( -name '*.yml' -o -name '*.yaml' \) \
-            -exec grep -hE '^[[:space:]]*-[[:space:]]+id:[[:space:]]*' {} + \
-            | sed -E \
-              's/^[[:space:]]*-[[:space:]]+id:[[:space:]]*//; s/[[:space:]]*$//' \
-            | sort); then
-            die "Could not read the provider Semgrep rule IDs."
-          fi
-          expected_rule_ids=$(printf '%s\n' \
-            javascript.express.ssrf \
-            javascript.jwt.hardcoded-secret \
-            javascript.password.weak-hashing \
-            javascript.security.command-injection \
-            javascript.security.insecure-cookie-flags \
-            javascript.security.insecure-cors \
-            javascript.security.insecure-random-token \
-            javascript.security.sql-injection \
-            config.github-actions.unpinned-actions \
-            config.github-actions.unsafe-expression-interpolation \
-            config.docker-compose.docker-socket-exposure \
-            | sort)
-          if [[ "$actual_rule_ids" != "$expected_rule_ids" ]]; then
-            die "The provider rule set does not contain exactly the eleven expected Semgrep rule IDs."
-          fi
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/sast/rules.sh"
 
       - name: Verify trusted Semgrep tools
         id: verify_tools
@@ -564,60 +322,7 @@ jobs:
       - name: Install Semgrep
         id: install
         continue-on-error: true
-        run: |
-          set -uo pipefail
-
-          install_log="$RUNNER_TEMP/semgrep-install.log"
-          pipx_home="$RUNNER_TEMP/pipx-home"
-          pipx_bin="$RUNNER_TEMP/pipx-bin"
-          install_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$install_started" >> "$GITHUB_OUTPUT"
-          install_succeeded=1
-
-          if ! rm -rf -- "$pipx_home" "$pipx_bin" \
-            || ! rm -f -- "$install_log"; then
-            install_succeeded=0
-          fi
-
-          if ! command -v pipx >/dev/null 2>&1; then
-            if [[ "$install_succeeded" -eq 1 ]] \
-               && { ! sudo apt-get update -qq > "$install_log" 2>&1 \
-               || ! sudo apt-get install --no-install-recommends -y -qq pipx \
-                 >> "$install_log" 2>&1; }; then
-              install_succeeded=0
-            fi
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]]; then
-            if ! mkdir -p "$pipx_home" "$pipx_bin"; then
-              install_succeeded=0
-            else
-              export PIPX_HOME="$pipx_home"
-              export PIPX_BIN_DIR="$pipx_bin"
-              if ! pipx install --force --python "$(command -v python3)" \
-                "semgrep==${SEMGREP_VERSION}" > "$install_log" 2>&1; then
-                install_succeeded=0
-              fi
-            fi
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]]; then
-            echo "$pipx_bin" >> "$GITHUB_PATH"
-            installed_version=$("$pipx_bin/semgrep" --version 2>/dev/null) \
-              || install_succeeded=0
-            if [[ "$install_succeeded" -eq 1 \
-               && "$installed_version" != "$SEMGREP_VERSION" ]]; then
-              install_succeeded=0
-            fi
-          fi
-
-          install_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "finished=$install_finished" >> "$GITHUB_OUTPUT"
-          if [[ "$install_succeeded" -ne 1 ]]; then
-            echo "::error::Semgrep installation or version verification failed; diagnostics were withheld."
-            exit 1
-          fi
-          echo "version=$installed_version" >> "$GITHUB_OUTPUT"
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/sast/install.sh"
 
       - name: Scan current commit with Semgrep
         id: head_scan
@@ -630,83 +335,9 @@ jobs:
           RULES_DIR: ${{ github.workspace }}/.gate-provider/rules
           CONSUMER_DIR: ${{ github.workspace }}/.gate-consumer
         run: |
-          set -uo pipefail
-
-          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
-          echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if ! "$SEMGREP_BINARY" scan --validate \
-            --config "$RULES_DIR/" --strict --metrics=off \
-            > "$SCAN_LOG" 2>&1; then
-            echo "::error::Trusted Semgrep rule validation failed; diagnostics were withheld."
-            exit 1
-          fi
-
-          raw_dir=$(dirname "$RAW_REPORT")
-          if ! mkdir -p "$raw_dir" || ! rm -f -- "$RAW_REPORT"; then
-            echo "::error::Could not create the temporary Semgrep report directory."
-            exit 1
-          fi
-
-          # Only provider-owned dependency and generated-output exclusions are used.
-          if ! ignore_file=$(mktemp "$CONSUMER_DIR/.gate-semgrepignore.XXXXXX"); then
-            echo "::error::Could not create the trusted Semgrep ignore policy."
-            exit 1
-          fi
-          ignore_filename=${ignore_file##*/}
-          if ! printf '%s\n' \
-            'node_modules/' 'vendor/' '.venv/' \
-            'build/' 'dist/' 'coverage/' 'target/' > "$ignore_file"; then
-            rm -f -- "$ignore_file"
-            echo "::error::Could not write the trusted Semgrep ignore policy."
-            exit 1
-          fi
-
-          if (cd "$CONSUMER_DIR" && "$SEMGREP_BINARY" scan \
-            --config "$RULES_DIR/" \
-            --x-semgrepignore-filename "$ignore_filename" \
-            --no-git-ignore \
-            --disable-nosem \
-            --no-rewrite-rule-ids \
-            --strict \
-            --json \
-            --output "$RAW_REPORT" \
-            --metrics=off \
-            .) > "$SCAN_LOG" 2>&1; then
-            scanner_exit_code=0
-          else
-            scanner_exit_code=$?
-          fi
-          scanner_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "finished=$scanner_finished" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
-
-          if ! rm -f -- "$ignore_file"; then
-            echo "::error::Could not remove the temporary Semgrep ignore policy."
-            exit 1
-          fi
-          report_problems() {
-            [[ -s "$RAW_REPORT" ]] || return 0
-            jq -r '.errors[]?
-              | (if (.type|type)=="array" then .type[0] else (.type // "Unknown") end) as $t
-              | (.path // .type[1][0].path? // "unknown file") as $p
-              | "\($t)\t\($p)"' "$RAW_REPORT" 2>/dev/null | sort -u | head -n 20 |
-            while IFS=$'\t' read -r t p; do
-              t=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9_ .-' | cut -c1-60)
-              p=$(printf '%s' "$p" | tr -cd 'A-Za-z0-9_ ./@-' | cut -c1-200)
-              echo "::error::Semgrep could not fully analyze '${p}' (${t}); rules were not applied to unparsed code."
-            done
-          }
-          if [[ "$scanner_exit_code" -ne 0 ]]; then
-            report_problems
-            echo "::error::Semgrep failed with exit code ${scanner_exit_code}; diagnostics were withheld."
-            exit 1
-          fi
-          if [[ ! -s "$RAW_REPORT" ]]; then
-            echo "::error::Semgrep completed without producing a JSON report."
-            exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/sast/scan.sh"
 
       - name: Normalize current Semgrep report
         id: head_normalize
@@ -747,83 +378,9 @@ jobs:
           RULES_DIR: ${{ github.workspace }}/.gate-provider/rules
           CONSUMER_DIR: ${{ github.workspace }}/.gate-base
         run: |
-          set -uo pipefail
-
-          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
-          echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if ! "$SEMGREP_BINARY" scan --validate \
-            --config "$RULES_DIR/" --strict --metrics=off \
-            > "$SCAN_LOG" 2>&1; then
-            echo "::error::Trusted Semgrep rule validation failed; diagnostics were withheld."
-            exit 1
-          fi
-
-          raw_dir=$(dirname "$RAW_REPORT")
-          if ! mkdir -p "$raw_dir" || ! rm -f -- "$RAW_REPORT"; then
-            echo "::error::Could not create the temporary Semgrep report directory."
-            exit 1
-          fi
-
-          # Only provider-owned dependency and generated-output exclusions are used.
-          if ! ignore_file=$(mktemp "$CONSUMER_DIR/.gate-semgrepignore.XXXXXX"); then
-            echo "::error::Could not create the trusted Semgrep ignore policy."
-            exit 1
-          fi
-          ignore_filename=${ignore_file##*/}
-          if ! printf '%s\n' \
-            'node_modules/' 'vendor/' '.venv/' \
-            'build/' 'dist/' 'coverage/' 'target/' > "$ignore_file"; then
-            rm -f -- "$ignore_file"
-            echo "::error::Could not write the trusted Semgrep ignore policy."
-            exit 1
-          fi
-
-          if (cd "$CONSUMER_DIR" && "$SEMGREP_BINARY" scan \
-            --config "$RULES_DIR/" \
-            --x-semgrepignore-filename "$ignore_filename" \
-            --no-git-ignore \
-            --disable-nosem \
-            --no-rewrite-rule-ids \
-            --strict \
-            --json \
-            --output "$RAW_REPORT" \
-            --metrics=off \
-            .) > "$SCAN_LOG" 2>&1; then
-            scanner_exit_code=0
-          else
-            scanner_exit_code=$?
-          fi
-          scanner_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "finished=$scanner_finished" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
-
-          if ! rm -f -- "$ignore_file"; then
-            echo "::error::Could not remove the temporary Semgrep ignore policy."
-            exit 1
-          fi
-          report_problems() {
-            [[ -s "$RAW_REPORT" ]] || return 0
-            jq -r '.errors[]?
-              | (if (.type|type)=="array" then .type[0] else (.type // "Unknown") end) as $t
-              | (.path // .type[1][0].path? // "unknown file") as $p
-              | "\($t)\t\($p)"' "$RAW_REPORT" 2>/dev/null | sort -u | head -n 20 |
-            while IFS=$'\t' read -r t p; do
-              t=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9_ .-' | cut -c1-60)
-              p=$(printf '%s' "$p" | tr -cd 'A-Za-z0-9_ ./@-' | cut -c1-200)
-              echo "::error::Semgrep could not fully analyze '${p}' (${t}); rules were not applied to unparsed code."
-            done
-          }
-          if [[ "$scanner_exit_code" -ne 0 ]]; then
-            report_problems
-            echo "::error::Semgrep failed with exit code ${scanner_exit_code}; diagnostics were withheld."
-            exit 1
-          fi
-          if [[ ! -s "$RAW_REPORT" ]]; then
-            echo "::error::Semgrep completed without producing a JSON report."
-            exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/sast/scan.sh"
 
       - name: Normalize base Semgrep report
         id: base_normalize
@@ -934,143 +491,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          set -uo pipefail
-
-          out_dir="$RUNNER_TEMP/sast-scan"
-          compare_dir="$RUNNER_TEMP/sast-compare"
-          mkdir -p "$out_dir" || exit 1
-
-          count_of() { jq -e 'if type == "array" then length else error("x") end' "$1" 2>/dev/null || echo null; }
-          number_or_null() { [[ "$1" =~ ^[0-9]+$ ]] && echo "$1" || echo null; }
-
-          status=error
-          error_type=setup_error
-          comparison_status=not_run
-          current_scan_status=error
-          base_scan_status=not_run
-          applicable=false
-          current=null
-          base=null
-          new=null
-          existing=null
-
-          [[ "$COMPARISON_REQUIRED" == "true" ]] && applicable=true
-          if [[ "$HEAD_SCAN_OUTCOME" == "success" && "$HEAD_NORMALIZE_OUTCOME" == "success" ]]; then
-            current_scan_status=success
-            current=$(count_of "$compare_dir/head-findings.json")
-          fi
-          if [[ "$COMPARISON_REQUIRED" != "true" ]]; then
-            base_scan_status=not_applicable
-            comparison_status=not_applicable
-          elif [[ "$BASE_SCAN_OUTCOME" == "success" && "$BASE_NORMALIZE_OUTCOME" == "success" ]]; then
-            base_scan_status=success
-            base=$(count_of "$compare_dir/base-findings.json")
-          elif [[ "$BASE_SCAN_OUTCOME" == "failure" || "$BASE_NORMALIZE_OUTCOME" == "failure" ]]; then
-            base_scan_status=error
-          fi
-
-          setup_ok=true
-          for outcome in "$CONSUMER_OUTCOME" "$RESOLVE_BASE_OUTCOME" \
-            "$PROVIDER_IDENTITY_OUTCOME" "$PROVIDER_OUTCOME" "$RULES_OUTCOME" \
-            "$TOOLS_OUTCOME" "$PREPARE_OUTCOME" "$INSTALL_OUTCOME"; do
-            [[ "$outcome" == "success" ]] || setup_ok=false
-          done
-          [[ "$applicable" == "true" && "$VERIFY_BASE_OUTCOME" != "success" ]] && setup_ok=false
-
-          if [[ "$setup_ok" == "true" ]]; then
-            if [[ "$current_scan_status" != "success" ]]; then
-              error_type=head_scan_error
-            elif [[ "$applicable" == "true" && "$base_scan_status" != "success" ]]; then
-              error_type=base_scan_error
-            elif [[ "$applicable" == "true" && "$COMPARE_OUTCOME" != "success" ]]; then
-              comparison_status=error
-              error_type=comparison_error
-            elif [[ "$applicable" != "true" && "$NO_BASELINE_OUTCOME" != "success" ]]; then
-              error_type=no_baseline_findings_error
-            else
-              new=$(count_of "$out_dir/new-findings.json")
-              existing=$(count_of "$out_dir/existing-findings.json")
-              if [[ "$new" != "null" && "$existing" != "null" && "$current" != "null" ]]; then
-                [[ "$applicable" == "true" ]] && comparison_status=success
-                error_type=""
-                if [[ "$new" -gt 0 ]]; then status=findings; else status=clean; fi
-              else
-                error_type=report_processing_error
-              fi
-            fi
-          fi
-
-          if ! rm -rf -- "$RUNNER_TEMP/semgrep-raw" "$compare_dir" \
-              "$RUNNER_TEMP/pipx-home" "$RUNNER_TEMP/pipx-bin" \
-             || ! rm -f -- "$RUNNER_TEMP"/semgrep-*.log; then
-            status=error
-            error_type=cleanup_error
-          fi
-
-          if [[ "$status" == "error" ]]; then
-            new=null
-            existing=null
-            rm -f -- "$out_dir/new-findings.json" "$out_dir/existing-findings.json"
-          fi
-
-          if ! jq -n \
-            --arg scanner "semgrep" \
-            --arg version "${INSTALLED_VERSION:-$SEMGREP_VERSION}" \
-            --arg status "$status" \
-            --arg error_type "$error_type" \
-            --arg comparison_status "$comparison_status" \
-            --arg current_scan_status "$current_scan_status" \
-            --arg base_scan_status "$base_scan_status" \
-            --argjson comparison_applicable "$applicable" \
-            --argjson findings "$current" \
-            --argjson base_findings "$base" \
-            --argjson new_findings "$new" \
-            --argjson existing_findings "$existing" \
-            --argjson exit_code "$(number_or_null "$HEAD_CODE")" \
-            --argjson base_exit_code "$(number_or_null "$BASE_CODE")" \
-            --arg install_started "$INSTALL_STARTED" \
-            --arg install_finished "$INSTALL_FINISHED" \
-            --arg scan_started "$HEAD_STARTED" \
-            --arg scan_finished "$HEAD_FINISHED" \
-            --arg base_scan_started "$BASE_STARTED" \
-            --arg base_scan_finished "$BASE_FINISHED" \
-            --arg event "$EVENT_NAME" \
-            --arg commit "$COMMIT_SHA" \
-            --arg base_commit "$BASE_SHA" \
-            'def opt: if . == "" then null else . end;
-             {scanner:$scanner, version:$version, status:$status, error_type:($error_type|opt),
-              comparison_status:$comparison_status, comparison_applicable:$comparison_applicable,
-              current_scan_status:$current_scan_status, base_scan_status:$base_scan_status,
-              findings:$findings, current_findings:$findings, base_findings:$base_findings,
-              new_findings:$new_findings, existing_findings:$existing_findings,
-              exit_code:$exit_code, base_exit_code:$base_exit_code,
-              output_path:"new-findings.json",
-              install_started:($install_started|opt), install_finished:($install_finished|opt),
-              scan_started:($scan_started|opt), scan_finished:($scan_finished|opt),
-              base_scan_started:($base_scan_started|opt), base_scan_finished:($base_scan_finished|opt),
-              event:$event, commit:$commit, base_commit:($base_commit|opt)}' \
-            > "$out_dir/status.json.tmp" \
-             || ! mv -f -- "$out_dir/status.json.tmp" "$out_dir/status.json"; then
-            rm -f -- "$out_dir/status.json.tmp"
-            echo "::error::Could not save the SAST status record."
-            exit 1
-          fi
-
-          policy_count="$new"
-          [[ "$policy_count" == "null" ]] && policy_count=0
-          {
-            echo "scan_status=$status"
-            echo "findings_count=$policy_count"
-            echo "comparison_status=$comparison_status"
-            echo "current_scan_status=$current_scan_status"
-            echo "base_scan_status=$base_scan_status"
-          } >> "$GITHUB_OUTPUT"
-
-          if [[ "$status" == "error" ]]; then
-            echo "::error::Semgrep scan did not complete successfully (${error_type})."
-            exit 1
-          fi
-          echo "Semgrep finished: status=${status}, new=${new}, existing=${existing}."
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/sast/status.sh"
 
       - name: Upload scan results
         if: always()
@@ -1172,6 +595,25 @@ jobs:
           path: .gate-provider
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Verify trusted gate scripts directory
+        id: gate_scripts
+        if: always() && steps.provider.outcome == 'success'
+        env:
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          head=$(git -C "$provider" rev-parse HEAD)
+          changes=$(git -C "$provider" status --porcelain --untracked-files=all --ignored -- .github)
+          links=$(find "$provider/.github" -type l -print -quit)
+
+          if [[ "$head" != "$PROVIDER_SHA" || -L "$provider/.github" \
+             || ! -d "$provider/.github/scripts" || -n "$changes" || -n "$links" ]]; then
+            echo "::error::The trusted gate scripts are missing or were modified."
+            exit 1
+          fi
       - name: Check out exact comparison base commit
         id: base
         if: steps.resolve_base.outputs.comparison_required == 'true'
@@ -1190,190 +632,25 @@ jobs:
           CONSUMER_REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ steps.resolve_base.outputs.base_sha }}
           BASE_DIR: ${{ github.workspace }}/.gate-base
-        run: |
-          set -euo pipefail
-
-          if [[ ! -d "$BASE_DIR" || -L "$BASE_DIR" ]] \
-             || [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The exact comparison base checkout is missing or invalid."
-            exit 1
-          fi
-
-          base_head=$(git -C "$BASE_DIR" rev-parse HEAD 2>/dev/null) \
-            || { echo "::error::Could not verify the comparison base commit."; exit 1; }
-
-          if [[ "$base_head" != "$BASE_SHA" ]]; then
-            echo "::error::The base checkout does not match the requested commit."
-            exit 1
-          fi
-
-          base_remote=$(git -C "$BASE_DIR" remote get-url origin 2>/dev/null) \
-            || { echo "::error::Could not verify the base checkout repository."; exit 1; }
-
-          expected_remote="https://github.com/${CONSUMER_REPOSITORY}"
-          if [[ "$base_remote" != "$expected_remote" ]] \
-             && [[ "$base_remote" != "${expected_remote}.git" ]]; then
-            echo "::error::The base checkout does not match the consumer repository."
-            exit 1
-          fi
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/common/verify-base.sh"
 
       - name: Verify trusted provider checkout and OSV tools
         id: verify_provider
         env:
           PROVIDER_REPO: ${{ steps.provider_identity.outputs.repository }}
           PROVIDER_SHA: ${{ steps.provider_identity.outputs.sha }}
-        run: |
-          set -euo pipefail
-
-          provider="$GITHUB_WORKSPACE/.gate-provider"
-          processor="cli/src/osv/process-report-file.js"
-          comparator="cli/src/osv/compare-findings.js"
-
-          die() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          [[ -d "$provider" && ! -L "$provider" ]] \
-            || die "The trusted provider checkout is missing or invalid."
-
-          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
-            || die "Could not verify the provider repository identity."
-
-          expected_remote="https://github.com/${PROVIDER_REPO}"
-          if [[ "$remote_url" != "$expected_remote" ]] \
-             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
-            die "The provider checkout does not match the reusable workflow repository."
-          fi
-
-          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
-            || die "Could not verify the provider checkout commit."
-
-          [[ "$head" == "$PROVIDER_SHA" ]] \
-            || die "The provider checkout is not at the expected workflow commit."
-
-          for tool in "$processor" "$comparator"; do
-            entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$tool" 2>/dev/null) \
-              || die "Could not verify a trusted OSV tool."
-
-            metadata="${entry%%$'\t'*}"
-            read -r mode object_type _ <<< "$metadata"
-
-            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-               || [[ "$object_type" != "blob" ]]; then
-              die "A trusted OSV tool is missing or is not a regular file."
-            fi
-
-            if [[ ! -f "$provider/$tool" || -L "$provider/$tool" ]] \
-               || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$tool"; then
-              die "A checked-out OSV tool differs from the trusted provider commit."
-            fi
-          done
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/verify-provider.sh"
 
       - name: Install OSV-Scanner with pinned checksum verification
         id: install
         continue-on-error: true
-        run: |
-          set -uo pipefail
-
-          install_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$install_started" >> "$GITHUB_OUTPUT"
-
-          install_dir="$RUNNER_TEMP/osv-scanner"
-          install_log="$RUNNER_TEMP/osv-install.log"
-          binary="$install_dir/osv-scanner"
-
-          install_succeeded=1
-
-          if ! rm -rf -- "$install_dir" || ! mkdir -p "$install_dir"; then
-            install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]] \
-             && ! curl --fail --silent --show-error --location --retry 3 \
-               "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" \
-               --output "$binary" > "$install_log" 2>&1; then
-            install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]]; then
-            printf '%s  %s\n' "$OSV_SCANNER_SHA256" "$binary" | sha256sum --check --status \
-              >> "$install_log" 2>&1 || install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]] && ! chmod 0755 "$binary"; then
-            install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]]; then
-            if ! installed_version=$("$binary" --version 2>/dev/null) \
-               || ! grep -Fxq \
-                 "osv-scanner version: ${OSV_SCANNER_VERSION}" \
-                 <<< "$installed_version"; then
-              install_succeeded=0
-            fi
-          fi
-
-          install_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "finished=$install_finished" >> "$GITHUB_OUTPUT"
-
-          if [[ "$install_succeeded" -ne 1 ]]; then
-            echo "::error::OSV-Scanner installation, checksum verification, or version verification failed."
-            exit 1
-          fi
-
-          echo "$install_dir" >> "$GITHUB_PATH"
-          echo "version=$OSV_SCANNER_VERSION" >> "$GITHUB_OUTPUT"
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/install.sh"
 
       - name: Prepare OSV scan and artifact directories
         id: prepare
-        run: |
-          set -euo pipefail
-
-          consumer_dir="$GITHUB_WORKSPACE/.gate-consumer"
-          raw_dir="$RUNNER_TEMP/osv-raw"
-          compare_dir="$RUNNER_TEMP/osv-compare"
-          out_dir="$RUNNER_TEMP/osv-scan"
-
-          if [[ ! -d "$consumer_dir" || -L "$consumer_dir" ]]; then
-            echo "::error::The consumer checkout is missing or invalid."
-            exit 1
-          fi
-
-          mkdir -p "$raw_dir" "$compare_dir" "$out_dir"
-          rm -f -- "$raw_dir/"* "$compare_dir/"* "$out_dir/"*
-
-          printf '[]\n' > "$compare_dir/head-findings.json"
-          printf '[]\n' > "$compare_dir/base-findings.json"
-          printf '[]\n' > "$out_dir/new-findings.json"
-          printf '[]\n' > "$out_dir/existing-findings.json"
-
-          consumer_real=$(realpath -e "$consumer_dir")
-
-          for directory in "$raw_dir" "$compare_dir" "$out_dir"; do
-            directory_real=$(realpath -e "$directory")
-            if [[ "$directory_real" == "$consumer_real" ]] \
-               || [[ "$directory_real" == "$consumer_real/"* ]]; then
-              echo "::error::OSV reports and artifacts must be outside the consumer source."
-              exit 1
-            fi
-          done
-
-          if [[ "${{ steps.resolve_base.outputs.comparison_required }}" == "true" ]]; then
-            base_dir="$GITHUB_WORKSPACE/.gate-base"
-
-            if [[ ! -d "$base_dir" || -L "$base_dir" ]]; then
-              echo "::error::The exact comparison base checkout is missing or invalid."
-              exit 1
-            fi
-
-            base_real=$(realpath -e "$base_dir")
-            if [[ "$base_real" == "$consumer_real" \
-               || "$base_real" == "$consumer_real/"* ]]; then
-              echo "::error::The base checkout must remain separate from the current source checkout."
-              exit 1
-            fi
-          fi
+        env:
+          COMPARISON_REQUIRED: ${{ steps.resolve_base.outputs.comparison_required }}
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/prepare.sh"
 
       - name: Create trusted OSV config
         run: touch "$RUNNER_TEMP/osv-scanner.toml"
@@ -1402,40 +679,9 @@ jobs:
           RAW_REPORT: ${{ runner.temp }}/osv-raw/head-report.json
           SCAN_LOG: ${{ runner.temp }}/osv-raw/head-scan.log
         run: |
-          set -uo pipefail
-
-          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if [[ ! -x "$OSV_BINARY" || ! -d "$SCAN_DIR" || -L "$SCAN_DIR" ]]; then
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::OSV-Scanner or the current source directory is unavailable."
-            exit 1
-          fi
-
-          if (cd "$SCAN_DIR" && "$OSV_BINARY" scan source \
-            --config "$RUNNER_TEMP/osv-scanner.toml" \
-            -r --format json --verbosity error \
-            --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
-            scanner_exit_code=0
-          else
-            scanner_exit_code=$?
-          fi
-
-          echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
-
-          case "$scanner_exit_code" in
-            0|1|128) ;;
-            *)
-              echo "::error::OSV-Scanner failed on the current commit with exit code ${scanner_exit_code}; diagnostics were withheld."
-              exit 1
-              ;;
-          esac
-
-          if [[ "$scanner_exit_code" -eq 128 ]]; then
-            printf '{"results":[]}\n' > "$RAW_REPORT" || exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/head-scan.sh"
 
       - name: Normalize current OSV report
         id: head_normalize
@@ -1448,30 +694,9 @@ jobs:
           FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/head-findings.json
           PROCESSOR_LOG: ${{ runner.temp }}/osv-raw/head-process.log
         run: |
-          set -uo pipefail
-
-          if [[ ! -f "$PROCESSOR" || -L "$PROCESSOR" ]]; then
-            echo "::error::The trusted OSV report processor is missing or invalid."
-            exit 1
-          fi
-
-          if [[ ! -s "$RAW_REPORT" ]]; then
-            echo "::error::The current OSV scan completed without producing a report."
-            exit 1
-          fi
-
-          if ! (cd "$SCAN_DIR" && node "$PROCESSOR" \
-            "$RAW_REPORT" "$FINDINGS_OUTPUT") > "$PROCESSOR_LOG" 2>&1; then
-            rm -f -- "$FINDINGS_OUTPUT"
-            echo "::error::The current OSV report failed validation or processing."
-            exit 1
-          fi
-
-          if ! jq -e 'type == "array"' "$FINDINGS_OUTPUT" >/dev/null 2>&1; then
-            rm -f -- "$FINDINGS_OUTPUT"
-            echo "::error::The trusted OSV processor did not produce a findings array."
-            exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/head-normalize.sh"
 
       - name: Run OSV-Scanner on exact comparison base
         id: base_scan
@@ -1489,40 +714,9 @@ jobs:
           RAW_REPORT: ${{ runner.temp }}/osv-raw/base-report.json
           SCAN_LOG: ${{ runner.temp }}/osv-raw/base-scan.log
         run: |
-          set -uo pipefail
-
-          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if [[ ! -x "$OSV_BINARY" || ! -d "$SCAN_DIR" || -L "$SCAN_DIR" ]]; then
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::OSV-Scanner or the comparison base source directory is unavailable."
-            exit 1
-          fi
-
-          if (cd "$SCAN_DIR" && "$OSV_BINARY" scan source \
-            --config "$RUNNER_TEMP/osv-scanner.toml" \
-            -r --format json --verbosity error \
-            --output-file "$RAW_REPORT" .) > "$SCAN_LOG" 2>&1; then
-            scanner_exit_code=0
-          else
-            scanner_exit_code=$?
-          fi
-
-          echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$scanner_exit_code" >> "$GITHUB_OUTPUT"
-
-          case "$scanner_exit_code" in
-            0|1|128) ;;
-            *)
-              echo "::error::OSV-Scanner failed on the comparison base with exit code ${scanner_exit_code}; diagnostics were withheld."
-              exit 1
-              ;;
-          esac
-
-          if [[ "$scanner_exit_code" -eq 128 ]]; then
-            printf '{"results":[]}\n' > "$RAW_REPORT" || exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/base-scan.sh"
 
       - name: Normalize comparison base OSV report
         id: base_normalize
@@ -1535,30 +729,9 @@ jobs:
           FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/base-findings.json
           PROCESSOR_LOG: ${{ runner.temp }}/osv-raw/base-process.log
         run: |
-          set -uo pipefail
-
-          if [[ ! -f "$PROCESSOR" || -L "$PROCESSOR" ]]; then
-            echo "::error::The trusted OSV report processor is missing or invalid."
-            exit 1
-          fi
-
-          if [[ ! -s "$RAW_REPORT" ]]; then
-            echo "::error::The base OSV scan completed without producing a report."
-            exit 1
-          fi
-
-          if ! (cd "$SCAN_DIR" && node "$PROCESSOR" \
-            "$RAW_REPORT" "$FINDINGS_OUTPUT") > "$PROCESSOR_LOG" 2>&1; then
-            rm -f -- "$FINDINGS_OUTPUT"
-            echo "::error::The base OSV report failed validation or processing."
-            exit 1
-          fi
-
-          if ! jq -e 'type == "array"' "$FINDINGS_OUTPUT" >/dev/null 2>&1; then
-            rm -f -- "$FINDINGS_OUTPUT"
-            echo "::error::The trusted OSV processor did not produce base findings as an array."
-            exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/base-normalize.sh"
 
       - name: Validate current OSV exit code and findings
         id: validate_head
@@ -1568,29 +741,9 @@ jobs:
           SCANNER_EXIT_CODE: ${{ steps.head_scan.outputs.exit_code }}
           FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/head-findings.json
         run: |
-          set -uo pipefail
-
-          if [[ ! "$SCANNER_EXIT_CODE" =~ ^(0|1|128)$ ]]; then
-            echo "::error::OSV-Scanner returned an unexpected current-commit exit code."
-            exit 1
-          fi
-
-          if ! count=$(jq -er \
-            'if type == "array" then length else error("not an array") end' \
-            "$FINDINGS_OUTPUT" 2>/dev/null) \
-             || [[ ! "$count" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not count normalized current OSV findings."
-            exit 1
-          fi
-
-          if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
-             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]] \
-             || [[ "$SCANNER_EXIT_CODE" -eq 128 && "$count" -ne 0 ]]; then
-            echo "::error::The current OSV exit code does not match the normalized findings count."
-            exit 1
-          fi
-
-          echo "findings_count=$count" >> "$GITHUB_OUTPUT"
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/validate-head.sh"
 
       - name: Validate base OSV exit code and findings
         id: validate_base_report
@@ -1600,29 +753,9 @@ jobs:
           SCANNER_EXIT_CODE: ${{ steps.base_scan.outputs.exit_code }}
           FINDINGS_OUTPUT: ${{ runner.temp }}/osv-compare/base-findings.json
         run: |
-          set -uo pipefail
-
-          if [[ ! "$SCANNER_EXIT_CODE" =~ ^(0|1|128)$ ]]; then
-            echo "::error::OSV-Scanner returned an unexpected base exit code."
-            exit 1
-          fi
-
-          if ! count=$(jq -er \
-            'if type == "array" then length else error("not an array") end' \
-            "$FINDINGS_OUTPUT" 2>/dev/null) \
-             || [[ ! "$count" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not count normalized base OSV findings."
-            exit 1
-          fi
-
-          if [[ "$SCANNER_EXIT_CODE" -eq 0 && "$count" -gt 0 ]] \
-             || [[ "$SCANNER_EXIT_CODE" -eq 1 && "$count" -eq 0 ]] \
-             || [[ "$SCANNER_EXIT_CODE" -eq 128 && "$count" -ne 0 ]]; then
-            echo "::error::The base OSV exit code does not match the normalized findings count."
-            exit 1
-          fi
-
-          echo "findings_count=$count" >> "$GITHUB_OUTPUT"
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/validate-base-report.sh"
 
       - name: Compare current findings against base findings
         id: compare
@@ -1640,43 +773,9 @@ jobs:
           NEW_FINDINGS: ${{ runner.temp }}/osv-scan/new-findings.json
           EXISTING_FINDINGS: ${{ runner.temp }}/osv-scan/existing-findings.json
         run: |
-          set -uo pipefail
-
-          if [[ ! -f "$COMPARATOR" || -L "$COMPARATOR" ]]; then
-            echo "::error::The trusted OSV comparison utility is missing or invalid."
-            exit 1
-          fi
-
-          if ! node "$COMPARATOR" "$HEAD_FINDINGS" "$BASE_FINDINGS" \
-            "$NEW_FINDINGS" "$EXISTING_FINDINGS" \
-            > "$RUNNER_TEMP/osv-raw/compare.log" 2>&1; then
-            rm -f -- "$NEW_FINDINGS" "$EXISTING_FINDINGS"
-            echo "::error::The normalized OSV findings could not be compared."
-            exit 1
-          fi
-
-          if ! jq -e 'type == "array"' "$NEW_FINDINGS" >/dev/null 2>&1 \
-             || ! jq -e 'type == "array"' "$EXISTING_FINDINGS" >/dev/null 2>&1; then
-            rm -f -- "$NEW_FINDINGS" "$EXISTING_FINDINGS"
-            echo "::error::The OSV comparison did not produce valid findings arrays."
-            exit 1
-          fi
-
-          head_count=$(jq 'length' "$HEAD_FINDINGS")
-          new_count=$(jq 'length' "$NEW_FINDINGS")
-          existing_count=$(jq 'length' "$EXISTING_FINDINGS")
-
-          if [[ "$head_count" -ne $((new_count + existing_count)) ]]; then
-            rm -f -- "$NEW_FINDINGS" "$EXISTING_FINDINGS"
-            echo "::error::The OSV comparison did not partition all current findings."
-            exit 1
-          fi
-
-          {
-            echo "head_findings_count=$head_count"
-            echo "new_findings_count=$new_count"
-            echo "existing_findings_count=$existing_count"
-          } >> "$GITHUB_OUTPUT"
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/compare.sh"
 
       - name: Prepare findings when no comparison baseline exists
         id: no_baseline
@@ -1755,349 +854,9 @@ jobs:
           COMPARISON_BASE_SHA: ${{ steps.resolve_base.outputs.base_sha }}
 
         run: |
-          set -uo pipefail
-
-          out_dir="$RUNNER_TEMP/osv-scan"
-          mkdir -p "$out_dir" || exit 1
-
-          head_code=null
-          if [[ "$HEAD_SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
-            head_code="$HEAD_SCANNER_EXIT_CODE"
-          fi
-
-          base_code=null
-          if [[ "$BASE_SCANNER_EXIT_CODE" =~ ^[0-9]+$ ]]; then
-            base_code="$BASE_SCANNER_EXIT_CODE"
-          fi
-
-          head_findings=0
-          head_findings_json=null
-          findings_json=null
-          if [[ "$HEAD_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
-            head_findings="$HEAD_FINDINGS_COUNT"
-            head_findings_json="$HEAD_FINDINGS_COUNT"
-            findings_json="$HEAD_FINDINGS_COUNT"
-          fi
-
-          base_findings_json=null
-          if [[ "$BASE_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
-            base_findings_json="$BASE_FINDINGS_COUNT"
-          fi
-
-          new_findings=0
-          if [[ "$NEW_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
-            new_findings="$NEW_FINDINGS_COUNT"
-          fi
-
-          existing_findings=0
-          if [[ "$EXISTING_FINDINGS_COUNT" =~ ^[0-9]+$ ]]; then
-            existing_findings="$EXISTING_FINDINGS_COUNT"
-          fi
-
-          new_findings_json=null
-          existing_findings_json=null
-          policy_findings_count=""
-
-          head_scan_status=error
-          if [[ "$HEAD_SCAN_OUTCOME" == "success" ]] \
-             && [[ "$HEAD_NORMALIZE_OUTCOME" == "success" ]] \
-             && [[ "$VALIDATE_HEAD_OUTCOME" == "success" ]]; then
-            if [[ "$HEAD_SCANNER_EXIT_CODE" == "128" ]]; then
-              head_scan_status=not_applicable
-            else
-              head_scan_status=success
-            fi
-          fi
-
-          if [[ "$COMPARISON_REQUIRED" == "true" ]]; then
-            if [[ "$BASE_CHECKOUT_OUTCOME" == "success" ]] \
-               && [[ "$BASE_VERIFY_OUTCOME" == "success" ]] \
-               && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
-               && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
-               && [[ "$VALIDATE_BASE_OUTCOME" == "success" ]]; then
-              if [[ "$BASE_SCANNER_EXIT_CODE" == "128" ]]; then
-                base_scan_status=not_applicable
-              else
-                base_scan_status=success
-              fi
-            elif [[ "$BASE_CHECKOUT_OUTCOME" == "failure" ]] \
-               || [[ "$BASE_VERIFY_OUTCOME" == "failure" ]] \
-               || [[ "$BASE_SCAN_OUTCOME" == "failure" ]] \
-               || [[ "$BASE_NORMALIZE_OUTCOME" == "failure" ]] \
-               || [[ "$VALIDATE_BASE_OUTCOME" == "failure" ]]; then
-              base_scan_status=error
-            else
-              base_scan_status=not_run
-            fi
-          else
-            base_scan_status=not_applicable
-          fi
-
-          status=workflow_error
-          error_type=workflow_error
-          comparison_status=not_run
-          comparison_applicable=false
-          scan_status=error
-          dependency_source_disappeared=false
-
-          if [[ "$COMPARISON_REQUIRED" == "true" ]]; then
-            comparison_applicable=true
-          else
-            comparison_status=not_applicable
-          fi
-
-          if [[ "$CONSUMER_OUTCOME" != "success" ]]; then
-            status=workflow_error
-            error_type=consumer_checkout_error
-          elif [[ "$RESOLVE_BASE_OUTCOME" != "success" ]]; then
-            status=base_sha_validation_error
-            error_type=base_sha_validation_error
-          elif [[ "$COMPARISON_REQUIRED" == "true" \
-             && "$BASE_CHECKOUT_OUTCOME" != "success" ]]; then
-            status=base_checkout_error
-            error_type=base_checkout_error
-          elif [[ "$COMPARISON_REQUIRED" == "true" \
-             && "$BASE_VERIFY_OUTCOME" != "success" ]]; then
-            status=base_checkout_error
-            error_type=base_checkout_verification_error
-          elif [[ "$PROVIDER_IDENTITY_OUTCOME" != "success" \
-             || "$PROVIDER_OUTCOME" != "success" ]]; then
-            status=provider_setup_error
-            error_type=provider_checkout_error
-          elif [[ "$PROVIDER_VERIFY_OUTCOME" != "success" ]]; then
-            status=provider_setup_error
-            error_type=trusted_tool_verification_error
-          elif [[ "$INSTALL_OUTCOME" != "success" ]]; then
-            status=scanner_error
-            error_type=scanner_install_error
-          elif [[ "$PREPARE_OUTCOME" != "success" ]]; then
-            status=workflow_error
-            error_type=scan_preparation_error
-          elif [[ "$HEAD_SCAN_OUTCOME" != "success" ]]; then
-            status=scanner_error
-            error_type=head_scan_error
-          elif [[ "$HEAD_NORMALIZE_OUTCOME" != "success" \
-             || "$VALIDATE_HEAD_OUTCOME" != "success" ]]; then
-            status=report_processing_error
-            error_type=head_report_processing_error
-          elif [[ "$COMPARISON_REQUIRED" == "true" \
-             && "$BASE_SCAN_OUTCOME" != "success" ]]; then
-            status=base_scan_error
-            error_type=base_scan_error
-          elif [[ "$COMPARISON_REQUIRED" == "true" \
-             && ( "$BASE_NORMALIZE_OUTCOME" != "success" \
-               || "$VALIDATE_BASE_OUTCOME" != "success" ) ]]; then
-            status=base_report_processing_error
-            error_type=base_report_processing_error
-          elif [[ "$COMPARISON_REQUIRED" == "true" ]]; then
-            if [[ "$COMPARE_OUTCOME" == "success" ]] \
-               && [[ "$HEAD_FINDINGS_COUNT" =~ ^[0-9]+$ ]] \
-               && [[ "$NEW_FINDINGS_COUNT" =~ ^[0-9]+$ ]] \
-               && [[ "$EXISTING_FINDINGS_COUNT" =~ ^[0-9]+$ ]] \
-               && [[ "$HEAD_FINDINGS_COUNT" -eq $((NEW_FINDINGS_COUNT + EXISTING_FINDINGS_COUNT)) ]]; then
-
-              comparison_status=success
-              scan_status=success
-              new_findings_json="$new_findings"
-              existing_findings_json="$existing_findings"
-              policy_findings_count="$new_findings"
-
-              if [[ "$new_findings" -gt 0 ]]; then
-                status=findings
-                error_type=""
-              else
-                status=clean
-                error_type=""
-              fi
-            else
-              comparison_status=error
-              status=comparison_error
-              error_type=comparison_error
-            fi
-          elif [[ "$NO_BASELINE_OUTCOME" == "success" ]] \
-             && [[ "$HEAD_FINDINGS_COUNT" =~ ^[0-9]+$ ]] \
-             && [[ "$NEW_FINDINGS_COUNT" =~ ^[0-9]+$ ]] \
-             && [[ "$EXISTING_FINDINGS_COUNT" =~ ^[0-9]+$ ]] \
-             && [[ "$HEAD_FINDINGS_COUNT" -eq "$NEW_FINDINGS_COUNT" ]] \
-             && [[ "$EXISTING_FINDINGS_COUNT" -eq 0 ]]; then
-
-            scan_status=success
-            new_findings_json="$new_findings"
-            existing_findings_json=0
-            existing_findings=0
-            policy_findings_count="$new_findings"
-
-            if [[ "$new_findings" -gt 0 ]]; then
-              status=findings
-              error_type=""
-            else
-              status=clean
-              error_type=""
-            fi
-          else
-            status=report_processing_error
-            error_type=no_baseline_findings_error
-          fi
-
-          # If the dependency source existed in the base but disappeared from
-          # the current commit, do not interpret the missing scan as a clean scan.
-          if [[ "$COMPARISON_REQUIRED" == "true" ]] \
-             && [[ "$HEAD_SCANNER_EXIT_CODE" == "128" ]] \
-             && [[ "$BASE_SCANNER_EXIT_CODE" == "0" || "$BASE_SCANNER_EXIT_CODE" == "1" ]] \
-             && [[ "$HEAD_SCAN_OUTCOME" == "success" ]] \
-             && [[ "$HEAD_NORMALIZE_OUTCOME" == "success" ]] \
-             && [[ "$VALIDATE_HEAD_OUTCOME" == "success" ]] \
-             && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
-             && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
-             && [[ "$VALIDATE_BASE_OUTCOME" == "success" ]] \
-             && [[ "$COMPARE_OUTCOME" == "success" ]] \
-             && [[ "$status" == "clean" || "$status" == "findings" ]]; then
-            status=incomplete
-            scan_status=error
-            error_type=dependency_source_disappeared
-            dependency_source_disappeared=true
-          fi
-
-          # No dependency sources exist in the current commit and,
-          # when comparison is required, none exist in the base either.
-          if [[ "$HEAD_SCANNER_EXIT_CODE" == "128" ]] \
-             && [[ "$HEAD_SCAN_OUTCOME" == "success" ]] \
-             && [[ "$HEAD_NORMALIZE_OUTCOME" == "success" ]] \
-             && [[ "$VALIDATE_HEAD_OUTCOME" == "success" ]] \
-             && [[ "$HEAD_FINDINGS_COUNT" == "0" ]]; then
-
-            if [[ "$COMPARISON_REQUIRED" != "true" ]]; then
-              if [[ "$NO_BASELINE_OUTCOME" == "success" ]] \
-                 && [[ "$NEW_FINDINGS_COUNT" == "0" ]] \
-                 && [[ "$EXISTING_FINDINGS_COUNT" == "0" ]]; then
-                status=not_applicable
-                scan_status=not_applicable
-                comparison_status=not_applicable
-                comparison_applicable=false
-                error_type=""
-                policy_findings_count=0
-                new_findings=0
-                existing_findings=0
-                new_findings_json=0
-                existing_findings_json=0
-              fi
-
-            elif [[ "$BASE_SCANNER_EXIT_CODE" == "128" ]] \
-               && [[ "$BASE_SCAN_OUTCOME" == "success" ]] \
-               && [[ "$BASE_NORMALIZE_OUTCOME" == "success" ]] \
-               && [[ "$VALIDATE_BASE_OUTCOME" == "success" ]] \
-               && [[ "$BASE_FINDINGS_COUNT" == "0" ]] \
-               && [[ "$COMPARE_OUTCOME" == "success" ]] \
-               && [[ "$NEW_FINDINGS_COUNT" == "0" ]] \
-               && [[ "$EXISTING_FINDINGS_COUNT" == "0" ]]; then
-
-              status=not_applicable
-              scan_status=not_applicable
-              comparison_status=not_applicable
-              comparison_applicable=false
-              error_type=""
-              policy_findings_count=0
-              new_findings=0
-              existing_findings=0
-              new_findings_json=0
-              existing_findings_json=0
-            fi
-          fi
-
-          if [[ "$status" != "clean" \
-             && "$status" != "findings" \
-             && "$status" != "not_applicable" ]]; then
-            printf '[]\n' > "$out_dir/new-findings.json" || exit 1
-            printf '[]\n' > "$out_dir/existing-findings.json" || exit 1
-          fi
-
-          if ! jq -n \
-            --arg scanner "osv-scanner" \
-            --arg version "$OSV_SCANNER_VERSION" \
-            --arg status "$status" \
-            --arg scan_status "$scan_status" \
-            --arg comparison_status "$comparison_status" \
-            --arg current_scan_status "$head_scan_status" \
-            --arg base_scan_status "$base_scan_status" \
-            --arg error_type "$error_type" \
-            --argjson comparison_applicable "$comparison_applicable" \
-            --argjson findings "$findings_json" \
-            --argjson current_findings "$head_findings_json" \
-            --argjson base_findings "$base_findings_json" \
-            --argjson new_findings "$new_findings_json" \
-            --argjson existing_findings "$existing_findings_json" \
-            --argjson exit_code "$head_code" \
-            --argjson base_exit_code "$base_code" \
-            --arg output_path "new-findings.json" \
-            --arg install_started "$INSTALL_STARTED" \
-            --arg install_finished "$INSTALL_FINISHED" \
-            --arg head_scan_started "$HEAD_SCAN_STARTED" \
-            --arg head_scan_finished "$HEAD_SCAN_FINISHED" \
-            --arg base_scan_started "$BASE_SCAN_STARTED" \
-            --arg base_scan_finished "$BASE_SCAN_FINISHED" \
-            --arg event "$EVENT_NAME" \
-            --arg event_action "$EVENT_ACTION" \
-            --arg repository "$CONSUMER_REPOSITORY" \
-            --arg commit "$CONSUMER_COMMIT_SHA" \
-            --arg base_commit "$COMPARISON_BASE_SHA" \
-            '{
-              scanner:$scanner,
-              version:$version,
-              status:$status,
-              scan_status:$scan_status,
-              comparison_status:$comparison_status,
-              current_scan_status:$current_scan_status,
-              base_scan_status:$base_scan_status,
-              comparison_applicable:$comparison_applicable,
-              error_type:(if $error_type == "" then null else $error_type end),
-              findings:$findings,
-              new_findings:$new_findings,
-              existing_findings:$existing_findings,
-              current_findings:$current_findings,
-              base_findings:$base_findings,
-              exit_code:$exit_code,
-              base_exit_code:$base_exit_code,
-              output_path:$output_path,
-              install_started:(if $install_started == "" then null else $install_started end),
-              install_finished:(if $install_finished == "" then null else $install_finished end),
-              scan_started:(if $head_scan_started == "" then null else $head_scan_started end),
-              scan_finished:(if $head_scan_finished == "" then null else $head_scan_finished end),
-              base_scan_started:(if $base_scan_started == "" then null else $base_scan_started end),
-              base_scan_finished:(if $base_scan_finished == "" then null else $base_scan_finished end),
-              event:$event,
-              event_action:(if $event_action == "" then null else $event_action end),
-              repository:$repository,
-              commit:$commit,
-              base_commit:(if $base_commit == "" then null else $base_commit end)
-            }' > "$out_dir/status.json.tmp"; then
-            rm -f -- "$out_dir/status.json.tmp"
-            echo "::error::Could not generate the OSV status record."
-            exit 1
-          fi
-
-          if ! mv -f -- "$out_dir/status.json.tmp" "$out_dir/status.json"; then
-            rm -f -- "$out_dir/status.json.tmp"
-            echo "::error::Could not save the OSV status record."
-            exit 1
-          fi
-
-          {
-            echo "scan_status=$status"
-            echo "findings_count=$policy_findings_count"
-            echo "comparison_status=$comparison_status"
-            echo "current_scan_status=$head_scan_status"
-            echo "base_scan_status=$base_scan_status"
-          } >> "$GITHUB_OUTPUT"
-
-          if [[ "$status" != "clean" \
-            && "$status" != "findings" \
-            && "$status" != "not_applicable" \
-            && "$dependency_source_disappeared" != "true" ]]; then
-            echo "::error::OSV scan did not complete successfully (${error_type})."
-            exit 1
-          fi
-          
-          echo "OSV-Scanner finished: status=${status}, new findings=${new_findings}, existing findings=${existing_findings}."
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/osv/status.sh"
 
       - name: Upload sanitized OSV scan results
         if: always()
@@ -2213,6 +972,25 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Verify trusted gate scripts directory
+        id: gate_scripts
+        if: always() && steps.provider.outcome == 'success'
+        env:
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          head=$(git -C "$provider" rev-parse HEAD)
+          changes=$(git -C "$provider" status --porcelain --untracked-files=all --ignored -- .github)
+          links=$(find "$provider/.github" -type l -print -quit)
+
+          if [[ "$head" != "$PROVIDER_SHA" || -L "$provider/.github" \
+             || ! -d "$provider/.github/scripts" || -n "$changes" || -n "$links" ]]; then
+            echo "::error::The trusted gate scripts are missing or were modified."
+            exit 1
+          fi
+
       - name: Check out exact comparison base commit
         id: base
         if: steps.resolve_base.outputs.comparison_required == 'true'
@@ -2231,32 +1009,7 @@ jobs:
           CONSUMER_REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ steps.resolve_base.outputs.base_sha }}
           BASE_DIR: ${{ github.workspace }}/.gate-base
-        run: |
-          set -euo pipefail
-
-          if [[ ! -d "$BASE_DIR" || -L "$BASE_DIR" ]] \
-             || [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The exact comparison base checkout is missing or invalid."
-            exit 1
-          fi
-
-          base_head=$(git -C "$BASE_DIR" rev-parse HEAD 2>/dev/null) \
-            || { echo "::error::Could not verify the comparison base commit."; exit 1; }
-
-          if [[ "$base_head" != "$BASE_SHA" ]]; then
-            echo "::error::The base checkout does not match the requested commit."
-            exit 1
-          fi
-
-          base_remote=$(git -C "$BASE_DIR" remote get-url origin 2>/dev/null) \
-            || { echo "::error::Could not verify the base checkout repository."; exit 1; }
-
-          expected_remote="https://github.com/${CONSUMER_REPOSITORY}"
-          if [[ "$base_remote" != "$expected_remote" ]] \
-             && [[ "$base_remote" != "${expected_remote}.git" ]]; then
-            echo "::error::The base checkout does not match the consumer repository."
-            exit 1
-          fi
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/common/verify-base.sh"
 
       - name: Validate consumer and trusted Hadolint scanner
         id: validate_checkouts
@@ -2265,81 +1018,7 @@ jobs:
           CONSUMER_SHA: ${{ github.sha }}
           PROVIDER_REPO: ${{ job.workflow_repository }}
           PROVIDER_SHA: ${{ job.workflow_sha }}
-        run: |
-          set -euo pipefail
-
-          die() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          consumer="$GITHUB_WORKSPACE/.gate-consumer"
-          provider="$GITHUB_WORKSPACE/.gate-provider"
-
-          if [[ ! -d "$consumer" || -L "$consumer" ]] \
-             || [[ ! "$CONSUMER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            die "The consumer checkout is missing or invalid."
-          fi
-
-          consumer_head=$(git -C "$consumer" rev-parse HEAD 2>/dev/null) \
-            || die "Could not verify the consumer checkout commit."
-
-          if [[ "$consumer_head" != "$CONSUMER_SHA" ]]; then
-            die "The consumer checkout does not match the requested commit."
-          fi
-
-          consumer_remote=$(git -C "$consumer" remote get-url origin 2>/dev/null) \
-            || die "Could not verify the consumer checkout repository."
-
-          expected_consumer_remote="https://github.com/${CONSUMER_REPOSITORY}"
-
-          if [[ "$consumer_remote" != "$expected_consumer_remote" ]] \
-             && [[ "$consumer_remote" != "${expected_consumer_remote}.git" ]]; then
-            die "The consumer checkout does not match the requested repository."
-          fi
-
-          if [[ ! -d "$provider" || -L "$provider" ]] \
-             || [[ ! "$PROVIDER_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
-             || [[ ! "$PROVIDER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            die "The trusted provider checkout is missing or invalid."
-          fi
-
-          provider_remote=$(git -C "$provider" remote get-url origin 2>/dev/null) \
-            || die "Could not verify the provider repository identity."
-
-          expected_provider_remote="https://github.com/${PROVIDER_REPO}"
-
-          if [[ "$provider_remote" != "$expected_provider_remote" ]] \
-             && [[ "$provider_remote" != "${expected_provider_remote}.git" ]]; then
-            die "The provider checkout does not match the reusable workflow repository."
-          fi
-
-          provider_head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
-            || die "Could not verify the provider checkout commit."
-
-          if [[ "$provider_head" != "$PROVIDER_SHA" ]]; then
-            die "The provider checkout is not at the expected workflow commit."
-          fi
-
-          for scanner in \
-            cli/src/hadolint/scan.js \
-            cli/src/hadolint/process-report.js \
-            cli/src/hadolint/compare-findings.js \
-            cli/src/compare/source-findings.js; do
-
-            entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$scanner" 2>/dev/null) \
-              || die "Could not verify trusted Hadolint source: $scanner."
-
-            metadata="${entry%%$'\t'*}"
-            read -r mode object_type _ <<< "$metadata"
-
-            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-               || [[ "$object_type" != "blob" ]] \
-               || [[ ! -f "$provider/$scanner" || -L "$provider/$scanner" ]] \
-               || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$scanner"; then
-              die "Trusted Hadolint source is missing or invalid: $scanner."
-            fi
-          done
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/hadolint/validate-checkouts.sh"
 
       - name: Prepare Hadolint directories
         id: prepare
@@ -2355,65 +1034,9 @@ jobs:
         id: install
         if: always() && steps.prepare.outcome == 'success' && steps.consumer.outcome == 'success' && steps.provider_identity.outcome == 'success' && steps.provider.outcome == 'success' && steps.validate_checkouts.outcome == 'success'
         run: |
-          set -uo pipefail
-
-          install_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$install_started" >> "$GITHUB_OUTPUT"
-
-          install_dir="$RUNNER_TEMP/hadolint-bin"
-          install_log="$RUNNER_TEMP/hadolint-install.log"
-          binary="$install_dir/hadolint-linux-x86_64"
-
-          install_succeeded=1
-
-          if ! rm -rf -- "$install_dir" \
-             || ! mkdir -p "$install_dir" \
-             || ! : > "$install_log"; then
-            install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]] \
-             && ! curl --fail --silent --show-error --location --retry 3 \
-               "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64" \
-               --output "$binary" > "$install_log" 2>&1; then
-            install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]]; then
-            printf '%s  %s\n' "$HADOLINT_SHA256" "$binary" | sha256sum --check --status \
-            >> "$install_log" 2>&1 || install_succeeded=0
-          fi
-          
-          if [[ "$install_succeeded" -eq 1 ]] \
-             && ! mv -- "$binary" "$install_dir/hadolint"; then
-            install_succeeded=0
-          fi
-
-          binary="$install_dir/hadolint"
-          installed_version=""
-
-          if [[ "$install_succeeded" -eq 1 ]] && ! chmod 0755 "$binary"; then
-            install_succeeded=0
-          fi
-
-          if [[ "$install_succeeded" -eq 1 ]]; then
-            if ! installed_version=$("$binary" --version 2>/dev/null) \
-               || ! grep -Eq '(^|[^0-9.])2[.]15[.]1([^0-9.]|$)' \
-                 <<< "$installed_version"; then
-              install_succeeded=0
-            fi
-          fi
-
-          install_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "finished=$install_finished" >> "$GITHUB_OUTPUT"
-
-          if [[ "$install_succeeded" -ne 1 ]]; then
-            echo "::error::Hadolint installation, checksum verification, or version verification failed; diagnostics were withheld."
-            exit 1
-          fi
-
-          echo "$install_dir" >> "$GITHUB_PATH"
-          echo "version=$HADOLINT_VERSION" >> "$GITHUB_OUTPUT"
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/hadolint/install.sh"
 
       - name: Scan current commit with Hadolint
         id: head_scan
@@ -2424,58 +1047,9 @@ jobs:
           FINDINGS_OUTPUT: ${{ runner.temp }}/hadolint-compare/head-findings.json
           SCAN_LOG: ${{ runner.temp }}/hadolint-raw/head-scan.log
         run: |
-          set -uo pipefail
-
-          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
-          echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if ! mkdir -p "$(dirname "$SCAN_LOG")"; then
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::Could not create the temporary Hadolint scan directory."
-            exit 1
-          fi
-
-          if node --input-type=module -e '
-            import { appendFile, writeFile } from "node:fs/promises";
-            import { pathToFileURL } from "node:url";
-
-            try {
-              const { runHadolintScan } = await import(
-                pathToFileURL(process.env.HADOLINT_SCANNER).href
-              );
-
-              const { foundDockerfiles, findings } = await runHadolintScan(process.env.CONSUMER_DIR);
-
-              if (!Array.isArray(findings)) {
-                throw new Error("Scanner result is not an array.");
-              }
-              
-              if (typeof foundDockerfiles !== "boolean") {
-                throw new Error("Scanner result does not include foundDockerfiles boolean.");
-              }
-
-              await writeFile(
-                process.env.FINDINGS_OUTPUT,
-                `${JSON.stringify(findings, null, 2)}\n`,
-                "utf8",
-              );
-
-              await appendFile(
-                process.env.GITHUB_OUTPUT,
-                `found_dockerfiles=${foundDockerfiles}\n`,
-              );
-            } catch {
-              process.exitCode = 1;
-            }
-          ' > "$SCAN_LOG" 2>&1; then
-            echo "exit_code=0" >> "$GITHUB_OUTPUT"
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          else
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::Hadolint scan failed; diagnostics were withheld."
-            exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/hadolint/scan.sh"
 
       - name: Scan comparison base with Hadolint
         id: base_scan
@@ -2486,58 +1060,9 @@ jobs:
           FINDINGS_OUTPUT: ${{ runner.temp }}/hadolint-compare/base-findings.json
           SCAN_LOG: ${{ runner.temp }}/hadolint-raw/base-scan.log
         run: |
-          set -uo pipefail
-
-          scan_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "started=$scan_started" >> "$GITHUB_OUTPUT"
-          echo "exit_code=null" >> "$GITHUB_OUTPUT"
-
-          if ! mkdir -p "$(dirname "$SCAN_LOG")"; then
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::Could not create the temporary Hadolint scan directory."
-            exit 1
-          fi
-
-          if node --input-type=module -e '
-            import { appendFile, writeFile } from "node:fs/promises";
-            import { pathToFileURL } from "node:url";
-
-            try {
-              const { runHadolintScan } = await import(
-                pathToFileURL(process.env.HADOLINT_SCANNER).href
-              );
-
-              const { foundDockerfiles, findings } = await runHadolintScan(process.env.CONSUMER_DIR);
-
-              if (!Array.isArray(findings)) {
-                throw new Error("Scanner result is not an array.");
-              }
-              
-              if (typeof foundDockerfiles !== "boolean") {
-                throw new Error("Scanner result does not include foundDockerfiles boolean.");
-              }
-
-              await writeFile(
-                process.env.FINDINGS_OUTPUT,
-                `${JSON.stringify(findings, null, 2)}\n`,
-                "utf8",
-              );
-
-              await appendFile(
-                process.env.GITHUB_OUTPUT,
-                `found_dockerfiles=${foundDockerfiles}\n`,
-              );
-            } catch {
-              process.exitCode = 1;
-            }
-          ' > "$SCAN_LOG" 2>&1; then
-            echo "exit_code=0" >> "$GITHUB_OUTPUT"
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          else
-            echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-            echo "::error::Hadolint scan failed; diagnostics were withheld."
-            exit 1
-          fi
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/hadolint/scan.sh"
 
       - name: Compare current findings against base findings
         id: compare
@@ -2618,149 +1143,9 @@ jobs:
           FOUND_DOCKERFILES: ${{ steps.head_scan.outputs.found_dockerfiles }}
           BASE_FOUND_DOCKERFILES: ${{ steps.base_scan.outputs.found_dockerfiles }}
         run: |
-          set -uo pipefail
-
-          out_dir="$RUNNER_TEMP/hadolint-scan"
-          compare_dir="$RUNNER_TEMP/hadolint-compare"
-          mkdir -p "$out_dir" || exit 1
-
-          count_of() { jq -e 'if type == "array" then length else error("x") end' "$1" 2>/dev/null || echo null; }
-          number_or_null() { [[ "$1" =~ ^[0-9]+$ ]] && echo "$1" || echo null; }
-
-          status=error
-          error_type=setup_error
-          comparison_status=not_run
-          current_scan_status=error
-          base_scan_status=not_run
-          applicable=false
-          current=null
-          base=null
-          new=null
-          existing=null
-
-          [[ "$COMPARISON_REQUIRED" == "true" ]] && applicable=true
-          if [[ "$HEAD_SCAN_OUTCOME" == "success" ]]; then
-            current_scan_status=success
-            current=$(count_of "$compare_dir/head-findings.json")
-          fi
-          if [[ "$COMPARISON_REQUIRED" != "true" ]]; then
-            base_scan_status=not_applicable
-            comparison_status=not_applicable
-          elif [[ "$BASE_SCAN_OUTCOME" == "success" ]]; then
-            base_scan_status=success
-            base=$(count_of "$compare_dir/base-findings.json")
-          elif [[ "$BASE_SCAN_OUTCOME" == "failure" ]]; then
-            base_scan_status=error
-          fi
-
-          setup_ok=true
-          for outcome in "$CONSUMER_OUTCOME" "$RESOLVE_BASE_OUTCOME" \
-            "$PROVIDER_IDENTITY_OUTCOME" "$PROVIDER_OUTCOME" "$CHECKOUT_VALIDATION_OUTCOME" \
-            "$PREPARE_OUTCOME" "$INSTALL_OUTCOME"; do
-            [[ "$outcome" == "success" ]] || setup_ok=false
-          done
-          [[ "$applicable" == "true" && "$VERIFY_BASE_OUTCOME" != "success" ]] && setup_ok=false
-
-          if [[ "$setup_ok" == "true" ]]; then
-            if [[ "$current_scan_status" != "success" ]]; then
-              error_type=head_scan_error
-            elif [[ "$applicable" == "true" && "$base_scan_status" != "success" ]]; then
-              error_type=base_scan_error
-            elif [[ "$applicable" == "true" && "$COMPARE_OUTCOME" != "success" ]]; then
-              comparison_status=error
-              error_type=comparison_error
-            elif [[ "$applicable" != "true" && "$NO_BASELINE_OUTCOME" != "success" ]]; then
-              error_type=no_baseline_findings_error
-            else
-              new=$(count_of "$out_dir/new-findings.json")
-              existing=$(count_of "$out_dir/existing-findings.json")
-              if [[ "$new" != "null" && "$existing" != "null" && "$current" != "null" ]]; then
-                [[ "$applicable" == "true" ]] && comparison_status=success
-                error_type=""
-                if [[ "$new" -gt 0 ]]; then
-                  status=findings
-                elif [[ "$FOUND_DOCKERFILES" != "true" ]]; then
-                  status=not_applicable
-                else
-                  status=clean
-                fi
-              else
-                error_type=report_processing_error
-              fi
-            fi
-          fi
-
-          if [[ "$status" == "error" ]]; then
-            new=null
-            existing=null
-            rm -f -- "$out_dir/new-findings.json" "$out_dir/existing-findings.json"
-          fi
-          if [[ "$base_scan_status" == "success" \
-            && "$BASE_FOUND_DOCKERFILES" != "true" ]]; then
-            base_scan_status=not_applicable
-          fi
-          if [[ "$status" != "error" && "$FOUND_DOCKERFILES" != "true" ]]; then
-            current_scan_status=not_applicable
-            comparison_status=not_applicable
-          fi
-          if ! jq -n \
-            --arg scanner "hadolint" \
-            --arg version "$HADOLINT_VERSION" \
-            --arg status "$status" \
-            --arg error_type "$error_type" \
-            --arg comparison_status "$comparison_status" \
-            --arg current_scan_status "$current_scan_status" \
-            --arg base_scan_status "$base_scan_status" \
-            --argjson comparison_applicable "$applicable" \
-            --argjson findings "$current" \
-            --argjson base_findings "$base" \
-            --argjson new_findings "$new" \
-            --argjson existing_findings "$existing" \
-            --argjson exit_code "$(number_or_null "$HEAD_CODE")" \
-            --argjson base_exit_code "$(number_or_null "$BASE_CODE")" \
-            --arg install_started "$INSTALL_STARTED" \
-            --arg install_finished "$INSTALL_FINISHED" \
-            --arg scan_started "$HEAD_STARTED" \
-            --arg scan_finished "$HEAD_FINISHED" \
-            --arg base_scan_started "$BASE_STARTED" \
-            --arg base_scan_finished "$BASE_FINISHED" \
-            --arg event "$EVENT_NAME" \
-            --arg commit "$COMMIT_SHA" \
-            --arg base_commit "$BASE_SHA" \
-            'def opt: if . == "" then null else . end;
-             {scanner:$scanner, version:$version, status:$status, error_type:($error_type|opt),
-              comparison_status:$comparison_status, comparison_applicable:$comparison_applicable,
-              current_scan_status:$current_scan_status, base_scan_status:$base_scan_status,
-              findings:$findings, current_findings:$findings, base_findings:$base_findings,
-              new_findings:$new_findings, existing_findings:$existing_findings,
-              exit_code:$exit_code, base_exit_code:$base_exit_code,
-              output_path:"new-findings.json",
-              install_started:($install_started|opt), install_finished:($install_finished|opt),
-              scan_started:($scan_started|opt), scan_finished:($scan_finished|opt),
-              base_scan_started:($base_scan_started|opt), base_scan_finished:($base_scan_finished|opt),
-              event:$event, commit:$commit, base_commit:($base_commit|opt)}' \
-            > "$out_dir/status.json.tmp" \
-             || ! mv -f -- "$out_dir/status.json.tmp" "$out_dir/status.json"; then
-            rm -f -- "$out_dir/status.json.tmp"
-            echo "::error::Could not save the Hadolint status record."
-            exit 1
-          fi
-
-          policy_count="$new"
-          [[ "$policy_count" == "null" ]] && policy_count=0
-          {
-            echo "scan_status=$status"
-            echo "findings_count=$policy_count"
-            echo "comparison_status=$comparison_status"
-            echo "current_scan_status=$current_scan_status"
-            echo "base_scan_status=$base_scan_status"
-          } >> "$GITHUB_OUTPUT"
-
-          if [[ "$status" == "error" ]]; then
-            echo "::error::Hadolint scan did not complete successfully (${error_type})."
-            exit 1
-          fi
-          echo "Hadolint finished: status=${status}, new=${new}, existing=${existing}."
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/hadolint/status.sh"
 
       - name: Upload sanitized Hadolint scan results
         if: always()
@@ -2873,6 +1258,25 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Verify trusted gate scripts directory
+        id: gate_scripts
+        if: always() && steps.provider.outcome == 'success'
+        env:
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          provider="$GITHUB_WORKSPACE/.gate-provider"
+          head=$(git -C "$provider" rev-parse HEAD)
+          changes=$(git -C "$provider" status --porcelain --untracked-files=all --ignored -- .github)
+          links=$(find "$provider/.github" -type l -print -quit)
+
+          if [[ "$head" != "$PROVIDER_SHA" || -L "$provider/.github" \
+             || ! -d "$provider/.github/scripts" || -n "$changes" || -n "$links" ]]; then
+            echo "::error::The trusted gate scripts are missing or were modified."
+            exit 1
+          fi
+
       - name: Check out trusted exceptions file
         id: trusted_exceptions
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -2889,52 +1293,7 @@ jobs:
         env:
           PROVIDER_REPO: ${{ job.workflow_repository }}
           PROVIDER_SHA: ${{ job.workflow_sha }}
-        run: |
-          set -euo pipefail
-
-          provider="$GITHUB_WORKSPACE/.gate-provider"
-
-          die() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          [[ -d "$provider" && ! -L "$provider" ]] \
-            || die "The trusted provider checkout is missing or invalid."
-
-          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
-            || die "Could not verify the provider repository identity."
-
-          expected_remote="https://github.com/${PROVIDER_REPO}"
-          if [[ "$remote_url" != "$expected_remote" ]] \
-             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
-            die "The provider checkout does not match the reusable workflow repository."
-          fi
-
-          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
-            || die "Could not verify the provider checkout commit."
-
-          [[ "$head" == "$PROVIDER_SHA" ]] \
-            || die "The provider checkout is not at the expected workflow commit."
-
-          for script in \
-            cli/src/exceptions/apply-exceptions.js \
-            cli/src/report/write-summary.js\
-            cli/src/policy/policy.js \
-            cli/src/policy/evaluate-file.js; do
-            entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
-              || die "Could not verify trusted script: $script"
-
-            metadata="${entry%%$'\t'*}"
-            read -r mode object_type _ <<< "$metadata"
-
-            if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-              || [[ "$object_type" != "blob" ]] \
-              || [[ ! -f "$provider/$script" || -L "$provider/$script" ]] \
-              || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$script"; then
-              die "Trusted script is missing or invalid: $script"
-            fi
-          done
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/gate/verify-scripts.sh"
 
       - name: Aggregate scanner reports
         id: aggregate
@@ -2953,211 +1312,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          set -euo pipefail
-
-          input="$RUNNER_TEMP/gate-artifacts"
-          output="$RUNNER_TEMP/gate-output"
-
-          mkdir -p "$output"
-
-          die() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          # All scanner artifacts are required.
-          for result in \
-            "$SECRETS_DOWNLOAD" \
-            "$SAST_DOWNLOAD" \
-            "$OSV_DOWNLOAD" \
-            "$HADOLINT_DOWNLOAD"; do
-            [[ "$result" == "success" ]] \
-              || die "A required scanner artifact could not be downloaded."
-          done
-
-          # Every scanner status file is required.
-          required_status_files=(
-            "$input/secrets/status.json"
-            "$input/sast/status.json"
-            "$input/osv/status.json"
-            "$input/hadolint/status.json"
-          )
-
-          for file in "${required_status_files[@]}"; do
-            [[ -f "$file" && ! -L "$file" ]] \
-              || die "A required scanner status file is missing."
-          done
-
-          # Load findings only from scanners that completed successfully.
-          # Failed or incomplete scanners contribute an empty array.
-          load_findings() {
-            local status_file="$1"
-            local findings_file="$2"
-            local output_file="$3"
-            local status
-
-            status=$(jq -er '.status | strings | select(length > 0)' "$status_file") \
-              || die "Could not read a valid scanner status."
-
-            case "$status" in
-              clean|findings)
-                [[ -f "$findings_file" && ! -L "$findings_file" ]] \
-                  || die "A successful scanner is missing its findings file."
-
-                jq -e 'type == "array"' "$findings_file" > /dev/null \
-                  || die "A scanner findings file is not a JSON array."
-
-                cp "$findings_file" "$output_file"
-                ;;
-
-              *)
-                echo "Scanner status: $status. Using an empty findings array."
-                echo '[]' > "$output_file"
-                ;;
-            esac
-          }
-
-          load_findings \
-            "$input/secrets/status.json" \
-            "$input/secrets/findings.json" \
-            "$RUNNER_TEMP/gitleaks-findings.json"
-
-          load_findings \
-            "$input/sast/status.json" \
-            "$input/sast/new-findings.json" \
-            "$RUNNER_TEMP/semgrep-findings.json"
-
-          load_findings \
-            "$input/osv/status.json" \
-            "$input/osv/new-findings.json" \
-            "$RUNNER_TEMP/osv-findings.json"
-
-          load_findings \
-            "$input/hadolint/status.json" \
-            "$input/hadolint/new-findings.json" \
-            "$RUNNER_TEMP/hadolint-findings.json"
-
-          # Concatenate normalized findings arrays.
-          if ! jq -s '
-            add |
-            sort_by(
-              (
-                {
-                  critical: 0,
-                  high: 1,
-                  medium: 2,
-                  low: 3,
-                  info: 4,
-                  unknown: 5
-                }[.severity] // 5
-              ),
-              (.file // ""),
-              (.line // 0)
-            )
-          ' \
-            "$RUNNER_TEMP/gitleaks-findings.json" \
-            "$RUNNER_TEMP/semgrep-findings.json" \
-            "$RUNNER_TEMP/osv-findings.json" \
-            "$RUNNER_TEMP/hadolint-findings.json" \
-            > "$output/findings.json.tmp"; then
-            die "Could not aggregate scanner findings."
-          fi
-
-          mv "$output/findings.json.tmp" "$output/all-findings.json"
-          [[ ! -L "$GITHUB_WORKSPACE/.gate-trusted/.security-gate" ]] \
-            || die "Invalid exceptions folder."
-          exceptions_file="$GITHUB_WORKSPACE/.gate-trusted/.security-gate/exceptions.json"
-          [[ ! -e "$exceptions_file" || ( -f "$exceptions_file" && ! -L "$exceptions_file" ) ]] \
-            || die "The exceptions file must be a regular file."
-
-          if [[ -e "$exceptions_file" ]]; then
-            echo "Using exceptions file from the trusted base checkout."
-          else
-            echo "No exceptions file found in the trusted base checkout."
-          fi
-
-          node "$GITHUB_WORKSPACE/.gate-provider/cli/src/exceptions/apply-exceptions.js" \
-            "$exceptions_file" "$output/all-findings.json" \
-            "$output/findings.json" "$output/suppressed.json" \
-            || die "Applying exceptions failed."
-
-          # Calculate summary from the unified findings array.
-          if ! jq '
-            {
-              total_findings: length,
-              by_severity: {
-                critical: ([.[] | select(.severity == "critical")] | length),
-                high: ([.[] | select(.severity == "high")] | length),
-                medium: ([.[] | select(.severity == "medium")] | length),
-                low: ([.[] | select(.severity == "low")] | length),
-                unknown: ([.[] | select(.severity == "unknown")] | length),
-                info: ([.[] | select(.severity == "info")] | length)
-              },
-              by_scanner: {
-                gitleaks: ([.[] | select(.tool == "gitleaks")] | length),
-                semgrep: ([.[] | select(.tool == "semgrep")] | length),
-                "osv-scanner": ([.[] | select(.tool == "osv-scanner")] | length),
-                hadolint: ([.[] | select(.tool == "hadolint")] | length)
-              }
-            }
-          ' "$output/findings.json" > "$output/summary.json"; then
-            die "Could not calculate the unified findings summary."
-          fi
-
-          generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          # Preserve the complete original scanner status objects.
-          if ! jq -n \
-            --arg schema_version "1.0" \
-            --arg repository "$REPOSITORY" \
-            --arg event "$EVENT_NAME" \
-            --arg commit "$COMMIT_SHA" \
-            --arg generated_at "$generated_at" \
-            --slurpfile gitleaks "$input/secrets/status.json" \
-            --slurpfile semgrep "$input/sast/status.json" \
-            --slurpfile osv "$input/osv/status.json" \
-            --slurpfile hadolint "$input/hadolint/status.json" \
-            --slurpfile summary "$output/summary.json" \
-            --slurpfile suppressed "$output/suppressed.json" \
-            '
-            def stamps: [.install_started, .install_finished, .scan_started, .scan_finished,
-                        .base_scan_started, .base_scan_finished]
-                        | map(select(type == "string" and length > 0) | fromdateiso8601);
-
-            ([$gitleaks[0], $semgrep[0], $osv[0], $hadolint[0]] | map(stamps) | add) as $t
-            | {
-                schema_version: $schema_version,
-                metadata: {
-                  repository: $repository,
-                  event: $event,
-                  commit: $commit,
-                  base_commit: ($osv[0].base_commit // null),
-                  generated_at: $generated_at
-                },
-                scanners: {
-                  gitleaks: $gitleaks[0],
-                  semgrep: $semgrep[0],
-                  "osv-scanner": $osv[0],
-                  hadolint: $hadolint[0]
-                },
-                summary: $summary[0],
-                suppressed: $suppressed[0],
-                timing: (
-                  if ($t | length) == 0 then null
-                  else {
-                    started_at: ($t | min | todateiso8601),
-                    finished_at: ($t | max | todateiso8601),
-                    duration_seconds: (($t | max) - ($t | min))
-                  } end
-                )
-              }' > "$output/aggregation.json.tmp"; then
-            die "Could not generate the intermediate aggregation report."
-          fi
-
-          mv "$output/aggregation.json.tmp" "$output/aggregation.json"
-
-          echo "Aggregation completed successfully."
-          echo "Total findings: $(jq '.total_findings' "$output/summary.json")"
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/gate/aggregate.sh"
 
       - name: Evaluate security policy
         id: policy
@@ -3168,121 +1325,9 @@ jobs:
           FINDINGS_FILE: ${{ runner.temp }}/gate-output/findings.json
           POLICY_FILE: ${{ runner.temp }}/gate-output/policy.json
         run: |
-          set -euo pipefail
-
-          security_dir="$GITHUB_WORKSPACE/.gate-trusted/.security-gate"
-          policy_yml="$security_dir/policy.yml"
-          policy_json="$RUNNER_TEMP/gate-policy.json"
-          osv_violations="$RUNNER_TEMP/gate-osv-violations.json"
-          rm -f -- "$policy_json" "$osv_violations"
-
-          if [[ -L "$security_dir" || -L "$policy_yml" ]] \
-             || [[ -e "$policy_yml" && ! -f "$policy_yml" ]]; then
-            echo "::error::The policy file must be a regular file."
-            exit 1
-          fi
-          if [[ -f "$policy_yml" ]]; then
-            echo "Using policy.yml from the trusted base checkout."
-            if ! yq -o=json '.' "$policy_yml" > "$policy_json" 2>/dev/null; then
-              echo "::error::The policy file could not be parsed."
-              exit 1
-            fi
-          else
-            echo "No policy.yml in the trusted base checkout; using the defaults."
-          fi
-
-          jq -n --slurpfile input "$AGGREGATION_FILE" '
-            $input[0] as $report
-            | ($report.scanners["osv-scanner"] // {}) as $osv
-
-            | (
-                if $osv.comparison_applicable == true then
-                  (
-                    ($osv.status == "clean" or $osv.status == "findings")
-                    and $osv.scan_status == "success"
-                    and $osv.comparison_status == "success"
-                    and $osv.current_scan_status == "success"
-                    and (
-                      $osv.exit_code == 0
-                      or $osv.exit_code == 1
-                    )
-                    and (
-                      (
-                        $osv.base_scan_status == "success"
-                        and (
-                          $osv.base_exit_code == 0
-                          or $osv.base_exit_code == 1
-                        )
-                      )
-                      or
-                      (
-                        $osv.base_scan_status == "not_applicable"
-                        and $osv.base_exit_code == 128
-                      )
-                    )
-                  )
-                else
-                  if $osv.status == "not_applicable" then
-                    (
-                      $osv.scan_status == "not_applicable"
-                      and $osv.comparison_status == "not_applicable"
-                      and $osv.current_scan_status == "not_applicable"
-                      and $osv.base_scan_status == "not_applicable"
-                      and $osv.exit_code == 128
-                      and (
-                        $osv.base_exit_code == null
-                        or $osv.base_exit_code == 128
-                      )
-                    )
-                  else
-                    (
-                      ($osv.status == "clean" or $osv.status == "findings")
-                      and $osv.scan_status == "success"
-                      and $osv.comparison_status == "not_applicable"
-                      and $osv.current_scan_status == "success"
-                      and $osv.base_scan_status == "not_applicable"
-                      and (
-                        $osv.exit_code == 0
-                        or $osv.exit_code == 1
-                      )
-                      and $osv.base_exit_code == null
-                    )
-                  end
-                end
-              ) as $osv_valid
-            | [
-                select($osv_valid == false)
-                    | {
-                        code: "osv_status_invalid",
-                        scanner: "osv-scanner",
-                        status: ($osv.status // "missing"),
-                        scan_status: ($osv.scan_status // "missing"),
-                        comparison_status: ($osv.comparison_status // "missing"),
-                        exit_code: ($osv.exit_code // null),
-                        base_exit_code: ($osv.base_exit_code // null),
-                        message: (
-                          if $osv.comparison_applicable == true
-                             and $osv.exit_code == 128
-                             and (
-                               $osv.base_exit_code == 0
-                               or $osv.base_exit_code == 1
-                             )
-                          then
-                            "OSV dependency source disappeared from the comparison target."
-                          else
-                            "OSV scan or comparison did not complete successfully."
-                          end
-                        )
-                      }
-              ]
-          ' > "$osv_violations"
-
-          node "$GITHUB_WORKSPACE/.gate-provider/cli/src/policy/evaluate-file.js" \
-            "$policy_json" "$AGGREGATION_FILE" "$FINDINGS_FILE" \
-            "$osv_violations" "$POLICY_FILE"
-
-          echo "Policy evaluation:"
-          jq . "$POLICY_FILE"
+          [[ "${{ steps.gate_scripts.outcome }}" == "success" ]] \
+            || { echo "::error::The gate scripts were not verified."; exit 1; }
+          bash -eo pipefail "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/gate/policy.sh"
       - name: Create final status report
         id: final_status
         if: always() && steps.aggregate.outcome == 'success' && steps.policy.outcome == 'success'
@@ -3423,52 +1468,31 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify trusted PR comment script
-        id: verify_script
+      - name: Verify trusted gate scripts directory
+        id: gate_scripts
+        if: always() && steps.provider.outcome == 'success'
         env:
-          PROVIDER_REPO: ${{ job.workflow_repository }}
           PROVIDER_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
 
           provider="$GITHUB_WORKSPACE/.gate-provider"
-          script="cli/src/pr/post-inline-comments.js"
+          head=$(git -C "$provider" rev-parse HEAD)
+          changes=$(git -C "$provider" status --porcelain --untracked-files=all --ignored -- .github)
+          links=$(find "$provider/.github" -type l -print -quit)
 
-          die() {
-            echo "::error::$1"
+          if [[ "$head" != "$PROVIDER_SHA" || -L "$provider/.github" \
+             || ! -d "$provider/.github/scripts" || -n "$changes" || -n "$links" ]]; then
+            echo "::error::The trusted gate scripts are missing or were modified."
             exit 1
-          }
-
-          [[ -d "$provider" && ! -L "$provider" ]] \
-            || die "The trusted provider checkout is missing or invalid."
-
-          remote_url=$(git -C "$provider" remote get-url origin 2>/dev/null) \
-            || die "Could not verify the provider repository identity."
-
-          expected_remote="https://github.com/${PROVIDER_REPO}"
-          if [[ "$remote_url" != "$expected_remote" ]] \
-             && [[ "$remote_url" != "${expected_remote}.git" ]]; then
-            die "The provider checkout does not match the reusable workflow repository."
           fi
 
-          head=$(git -C "$provider" rev-parse HEAD 2>/dev/null) \
-            || die "Could not verify the provider checkout commit."
-
-          [[ "$head" == "$PROVIDER_SHA" ]] \
-            || die "The provider checkout is not at the expected workflow commit."
-
-          entry=$(git -C "$provider" ls-tree "$PROVIDER_SHA" -- "$script" 2>/dev/null) \
-            || die "Could not verify trusted PR comment script."
-
-          metadata="${entry%%$'\t'*}"
-          read -r mode object_type _ <<< "$metadata"
-
-          if [[ "$mode" != "100644" && "$mode" != "100755" ]] \
-             || [[ "$object_type" != "blob" ]] \
-             || [[ ! -f "$provider/$script" || -L "$provider/$script" ]] \
-             || ! git -C "$provider" diff --quiet "$PROVIDER_SHA" -- "$script"; then
-            die "Trusted PR comment script is missing or invalid."
-          fi
+      - name: Verify trusted PR comment script
+        id: verify_script
+        env:
+          PROVIDER_REPO: ${{ job.workflow_repository }}
+          PROVIDER_SHA: ${{ job.workflow_sha }}
+        run: bash -e "$GITHUB_WORKSPACE/.gate-provider/.github/scripts/pr-comments/verify-script.sh"
 
       - name: Download aggregated gate results
         id: download_gate
