@@ -19,7 +19,7 @@ jobs:
       GITLEAKS_VERSION: "8.30.1"
     steps:
       - name: Check out full history
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -107,7 +107,7 @@ jobs:
 
       - name: Check out provider repository at the workflow commit
         id: provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -175,7 +175,7 @@ jobs:
     steps:
       - name: Check out consumer source
         id: consumer
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -234,7 +234,7 @@ jobs:
 
       - name: Check out provider repository at the workflow commit
         id: provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -264,7 +264,7 @@ jobs:
       - name: Check out exact comparison base commit
         id: base
         if: steps.resolve_base.outputs.comparison_required == 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ steps.resolve_base.outputs.base_sha }}
@@ -526,7 +526,7 @@ jobs:
     steps:
       - name: Check out consumer source
         id: consumer
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -588,7 +588,7 @@ jobs:
 
       - name: Check out trusted provider
         id: provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -617,7 +617,7 @@ jobs:
       - name: Check out exact comparison base commit
         id: base
         if: steps.resolve_base.outputs.comparison_required == 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ steps.resolve_base.outputs.base_sha }}
@@ -905,7 +905,7 @@ jobs:
     steps:
       - name: Check out consumer source
         id: consumer
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -964,7 +964,7 @@ jobs:
 
       - name: Check out trusted provider
         id: provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -994,7 +994,7 @@ jobs:
       - name: Check out exact comparison base commit
         id: base
         if: steps.resolve_base.outputs.comparison_required == 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ steps.resolve_base.outputs.base_sha }}
@@ -1250,7 +1250,7 @@ jobs:
 
       - name: Check out trusted provider
         id: provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -1279,7 +1279,7 @@ jobs:
 
       - name: Check out trusted exceptions file
         id: trusted_exceptions
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.event.pull_request.base.ref || github.sha }}
@@ -1460,7 +1460,7 @@ jobs:
 
       - name: Check out trusted provider
         id: provider
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
