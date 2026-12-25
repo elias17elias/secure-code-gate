@@ -99,6 +99,7 @@ test("runs Semgrep with the custom rules and shell disabled", async () => {
     "--config",
     "/repo/rules",
     "--no-rewrite-rule-ids",
+    "--strict",
     "--json",
     "--output",
     "/system-temp/secure-code-gate-semgrep-test/report.json",
@@ -217,5 +218,17 @@ test("does not hide cleanup failures after a successful scan", async () => {
   await assert.rejects(
     runSemgrepScan(undefined, dependencies),
     /Could not clean up temporary scan files/,
+  );
+});
+
+test("names the files Semgrep could not analyze", async () => {
+  const { dependencies } = createHarness({
+    scannerExitCode: 3,
+    reportContent: JSON.stringify({ errors: [{ path: "/workspace/project/src/bad.js" }] }),
+  });
+
+  await assert.rejects(
+    runSemgrepScan("/workspace/project", dependencies),
+    /exit code 3\. Could not fully analyze: src\/bad\.js$/,
   );
 });

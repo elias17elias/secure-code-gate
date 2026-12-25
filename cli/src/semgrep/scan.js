@@ -96,6 +96,22 @@ async function resolveTemporaryBase(sourcePath, dependencies) {
   return temporaryBase;
 }
 
+/** Names the files Semgrep could not analyze, as the CI job does. */
+async function unparsedFiles(sourcePath, reportPath, dependencies) {
+  try {
+    const { errors = [] } = JSON.parse(await dependencies.readFile(reportPath, "utf8"));
+    const files = errors
+      .map((error) => error.path ?? error.type?.[1]?.[0]?.path)
+      .filter((path) => typeof path === "string")
+      .map((path) => (isAbsolute(path) ? relative(sourcePath, path) : path))
+      // File names come from the scanned project, so strip control characters.
+      .map((path) => path.replace(/[^\w ./@-]/g, "").slice(0, 200));
+    return [...new Set(files)].slice(0, 20);
+  } catch {
+    return [];
+  }
+}
+
 async function runScanner(sourcePath, rulesDirectory, reportPath, dependencies) {
   try {
     await dependencies.execFile(
@@ -126,7 +142,11 @@ async function runScanner(sourcePath, rulesDirectory, reportPath, dependencies) 
       );
     }
     if (Number.isInteger(error?.code)) {
-      throw new SemgrepScanError(`Semgrep scan failed with exit code ${error.code}.`);
+      const files = await unparsedFiles(sourcePath, reportPath, dependencies);
+      const detail = files.length ? ` Could not fully analyze: ${files.join(", ")}` : "";
+      throw new SemgrepScanError(
+        `Semgrep scan failed with exit code ${error.code}.${detail}`,
+      );
     }
     throw new SemgrepScanError("Semgrep could not complete the scan.");
   }
