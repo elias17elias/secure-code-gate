@@ -11,6 +11,7 @@ const SCANNERS = [
 ];
 const MAX_FINDING_ROWS = 50;
 const MAX_SUPPRESSED_ROWS = 50;
+const MAX_EXISTING_ROWS = 50;
 const MAX_VIOLATIONS = 20;
 const MAX_BYTES = 900_000; // GitHub limits one step summary to 1 MiB.
 
@@ -54,7 +55,7 @@ function tableOrNote(header, rows, extra) {
   return lines;
 }
 
-export function renderSummary({ status, findings = [], suppressed = [] }) {
+export function renderSummary({ status, findings = [], suppressed = [], existing = [] }) {
   if (!isObject(status)) {
     return [
       "## ❌ Secure Code Gate: no report",
@@ -133,6 +134,20 @@ export function renderSummary({ status, findings = [], suppressed = [] }) {
     out.push(...tableOrNote("| Severity | Tool | Rule | Location | Message |\n| --- | --- | --- | --- | --- |", rows, more));
   }
 
+  // Findings already present in the base commit: listed, but they never block.
+  const known = (Array.isArray(existing) ? existing : [])
+    .filter(isObject)
+    .sort((a, b) => rank(a.severity) - rank(b.severity) || String(a.file ?? "").localeCompare(String(b.file ?? "")));
+  if (known.length) {
+    out.push("", "<details>", `<summary>Existing findings (${known.length}): already in the base, not blocking</summary>`, "");
+    const rows = known.slice(0, MAX_EXISTING_ROWS).map(
+      (f) => `| ${clean(f.severity, 12)} | ${clean(f.tool, 20)} | \`${clean(f.ruleId, 80)}\` | ${location(f)} | ${clean(f.title ?? f.message, 100)} |`,
+    );
+    const more = known.length > MAX_EXISTING_ROWS ? `_${known.length - MAX_EXISTING_ROWS} more not shown._` : "";
+    out.push(...tableOrNote("| Severity | Tool | Rule | Location | Message |\n| --- | --- | --- | --- | --- |", rows, more));
+    out.push("", "</details>");
+  }
+
   // Suppressed findings
   const accepted = (Array.isArray(suppressed) ? suppressed : []).filter(isObject);
   if (accepted.length) {
@@ -169,11 +184,13 @@ function readJson(path, fallback) {
   }
 }
 
-function main([statusPath, findingsPath, suppressedPath]) {
+function main([statusPath, findingsPath, suppressedPath, ...existingPaths]) {
   const status = statusPath ? readJson(statusPath, null) : null;
   const findings = findingsPath ? readJson(findingsPath, []) : [];
   const suppressed = suppressedPath ? readJson(suppressedPath, []) : [];
-  const markdown = renderSummary({ status, findings, suppressed });
+  // A scanner that failed or was skipped may have no existing-findings file.
+  const existing = existingPaths.flatMap((path) => readJson(path, []));
+  const markdown = renderSummary({ status, findings, suppressed, existing });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
   else process.stdout.write(markdown);
 }

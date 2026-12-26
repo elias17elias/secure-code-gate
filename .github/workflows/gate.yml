@@ -1356,10 +1356,14 @@ jobs:
           STATUS_FILE: ${{ runner.temp }}/gate-output/status.json
           FINDINGS_FILE: ${{ runner.temp }}/gate-output/findings.json
           SUPPRESSED_FILE: ${{ runner.temp }}/gate-output/suppressed.json
+          ARTIFACTS_DIR: ${{ runner.temp }}/gate-artifacts
         run: |
           set -uo pipefail
           node "$GITHUB_WORKSPACE/.gate-provider/cli/src/report/write-summary.js" \
-            "$STATUS_FILE" "$FINDINGS_FILE" "$SUPPRESSED_FILE"
+            "$STATUS_FILE" "$FINDINGS_FILE" "$SUPPRESSED_FILE" \
+            "$ARTIFACTS_DIR/sast/existing-findings.json" \
+            "$ARTIFACTS_DIR/osv/existing-findings.json" \
+            "$ARTIFACTS_DIR/hadolint/existing-findings.json"
 
       - name: Upload aggregation results
         id: upload
