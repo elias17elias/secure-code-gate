@@ -275,7 +275,8 @@ function getExistingFingerprints(comments) {
     const fingerprints = new Set();
 
     for (const comment of comments) {
-        if (typeof comment.body !== "string") {
+        // An outdated comment (line is null) no longer counts: the code under it changed.
+        if (typeof comment.body !== "string" || comment.line === null) {
             continue;
         }
 
