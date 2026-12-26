@@ -100,6 +100,21 @@ function normalizeFilePath(sourcePath, sourceDirectory) {
   return pathFromRoot.split(sep).join("/");
 }
 
+/** The versions that fix the package, taken from the advisory's ranges. */
+function suggestFix(packageName, affectedRanges) {
+  const versions = affectedRanges
+    .filter((entry) => entry.package.name === packageName)
+    .flatMap((entry) => entry.ranges)
+    .filter((range) => range.type !== "GIT") // Git ranges list commits, not versions.
+    .flatMap((range) => range.events)
+    .map((event) => event.fixed)
+    .filter(Boolean);
+  const fixed = [...new Set(versions)].slice(0, 4);
+  return fixed.length
+    ? `Upgrade ${packageName} to a fixed version: ${fixed.join(", ")}.`
+    : "No fixed version is listed; check the advisory.";
+}
+
 function validateSource(source, index, sourceDirectory) {
   const path = `results[${index}].source`;
   if (!isObject(source)) {
@@ -411,6 +426,7 @@ function validateVulnerability(
       message ??
       `No advisory description is available for ${id} affecting ` +
         `${packageInfo.name}@${packageInfo.version}.`,
+    fix: suggestFix(packageInfo.name, affectedRanges),
     file,
     line: null,
     metadata,

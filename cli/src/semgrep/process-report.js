@@ -142,6 +142,7 @@ function validateFinding(finding, index) {
     originalSeverity,
     title,
     message,
+    fix: typeof scannerMetadata?.remediation === "string" ? scannerMetadata.remediation : null,
     file,
     line: startLine,
     metadata,

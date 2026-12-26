@@ -32,6 +32,7 @@ const expectedFinding = {
   originalSeverity: "ERROR",
   title: "Server-side request forgery",
   message: "User-controlled URL reaches a network request.",
+  fix: null,
   file: "src/example.js",
   line: 12,
   metadata: {
@@ -86,6 +87,7 @@ test("normalizes multiple findings and preserves only safe scanner metadata", ()
     originalSeverity: "WARNING",
     title: "A second finding.",
     message: "A second finding.",
+    fix: null,
     file: "src/other.js",
     line: 12,
     metadata: { endLine: 13 },
@@ -244,4 +246,13 @@ test("handles optional end location and metadata", () => {
 
   assert.equal(finding.title, "Description");
   assert.deepEqual(finding.metadata, {});
+});
+
+test("copies the rule's remediation text into fix", () => {
+  const finding = validFinding();
+  finding.extra.metadata = { remediation: "Allow-list destination hosts." };
+
+  const [result] = processSemgrepReport({ errors: [], results: [finding] });
+
+  assert.equal(result.fix, "Allow-list destination hosts.");
 });

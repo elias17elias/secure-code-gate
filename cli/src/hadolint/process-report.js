@@ -92,10 +92,35 @@ function validateFinding(finding, index, sourceDirectory) {
     originalSeverity: level,
     title: code,
     message,
+    fix: suggestFix(code),
     file,
     line: finding.line,
     metadata: { column: finding.column },
   };
+}
+
+const RULE_FIXES = {
+  DL3002: "Make the last USER a non-root user.",
+  DL3006: "Tag the base image with an explicit version.",
+  DL3007: "Use a specific image tag instead of latest.",
+  DL3008: "Pin apt package versions.",
+  DL3009: "Delete the apt lists in the same RUN instruction.",
+  DL3013: "Pin pip package versions.",
+  DL3015: "Add --no-install-recommends to apt-get install.",
+  DL3018: "Pin apk package versions.",
+  DL3020: "Use COPY instead of ADD for local files.",
+  DL3025: "Write CMD and ENTRYPOINT in JSON array form.",
+  DL3042: "Add --no-cache-dir to pip install.",
+  DL3059: "Combine consecutive RUN instructions.",
+  DL4006: "Set SHELL with -o pipefail before a RUN that uses a pipe.",
+};
+
+/** Short advice for common rules, plus the rule's documentation page. */
+function suggestFix(code) {
+  const advice = Object.hasOwn(RULE_FIXES, code) ? `${RULE_FIXES[code]} ` : "";
+  if (/^DL\d+$/.test(code)) return `${advice}See https://github.com/hadolint/hadolint/wiki/${code}`;
+  if (/^SC\d+$/.test(code)) return `${advice}See https://www.shellcheck.net/wiki/${code}`;
+  return advice.trim() || null;
 }
 
 export function processHadolintReport(report, options = {}) {

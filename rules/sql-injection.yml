@@ -10,6 +10,7 @@ rules:
       parameterization. Use a parameterized query instead of constructing SQL
       with user input.
     metadata:
+      remediation: "Use parameterized queries and pass user input as values."
       short_description: potential SQL injection vulnerability.
       category: security
       cwe:

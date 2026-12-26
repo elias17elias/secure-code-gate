@@ -26,6 +26,7 @@ const expectedFinding = {
   originalSeverity: null,
   title: "Generic API Key",
   message: "Generic API Key",
+  fix: "Revoke and rotate the secret, remove it from the code, and load it from a secret store.",
   file: "src/config.js",
   line: 12,
   metadata: {

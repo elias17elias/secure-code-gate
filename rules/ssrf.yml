@@ -12,6 +12,7 @@ rules:
       the parsed hostname against an allowlist, block private and link-local
       addresses, and disable redirects.
     metadata:
+      remediation: "Allow-list destination hosts; do not build the URL or host from request data."
       short_description: Untrusted HTTP request data reaches the URL or host of an outbound HTTP request (SSRF).
       category: security
       cwe:

@@ -182,16 +182,7 @@ function getFindingDetails(item) {
     const title = item?.title ?? item?.message ?? "Security finding";
     const message = item?.message ?? item?.description ?? "";
 
-
-    function hadolintFix(ruleId) {
-        if (/^DL\d+$/.test(ruleId)) return `See https://github.com/hadolint/hadolint/wiki/${ruleId}`;
-        if (/^SC\d+$/.test(ruleId)) return `See https://www.shellcheck.net/wiki/${ruleId}`;
-        return null;
-    }
-    function gitleaksFix() {
-        return "Remove the secret from the code, rotate it immediately, and load it from a secret store or environment variable."
-    }
-    const fixText = item?.tool === "hadolint" ? hadolintFix(rule) : item?.tool === "gitleaks" ? gitleaksFix() : null;
+    const fixText = String(item?.fix ?? "").replace(/[\r\n<>]/g, " ").trim();
 
     const details = [
         `**[${severity}]${tool}${rule ? ` \`${rule}\`` : ""}**`,

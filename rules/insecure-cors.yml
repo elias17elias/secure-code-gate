@@ -6,6 +6,7 @@ rules:
     severity: WARNING
     message: "Permissive CORS configuration requires review."
     metadata:
+      remediation: "Allow only a fixed list of trusted origins, especially with credentials."
       short_description: Permissive CORS configuration requires review.
       category: security
       cwe:

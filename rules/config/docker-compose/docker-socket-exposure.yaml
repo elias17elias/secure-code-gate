@@ -20,6 +20,7 @@ rules:
         - "**/compose.*.yml"
         - "**/compose.*.yaml"  
     metadata:
+      remediation: "Remove the Docker socket mount from the service."
       short_description: Docker socket is mounted into a container.
       category: security
       technology:

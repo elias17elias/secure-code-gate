@@ -63,7 +63,7 @@ test("scanned text cannot break tables or create links", () => {
   const text = renderSummary({ status: baseStatus(), findings });
   const row = text.split("\n").find((l) => l.includes("| semgrep |"));
   assert.ok(row);
-  assert.equal(row.split("|").length, 7); // 5 cells plus the outer edges
+  assert.equal(row.split("|").length, 8); // 6 cells plus the outer edges
   assert.doesNotMatch(row, /\[x\]|<img|\n/);
 });
 

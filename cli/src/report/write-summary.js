@@ -128,10 +128,10 @@ export function renderSummary({ status, findings = [], suppressed = [], existing
     out.push("No active findings.");
   } else {
     const rows = sorted.slice(0, MAX_FINDING_ROWS).map(
-      (f) => `| ${clean(f.severity, 12)} | ${clean(f.tool, 20)} | \`${clean(f.ruleId, 80)}\` | ${location(f)} | ${clean(f.title ?? f.message, 100)} |`,
+      (f) => `| ${clean(f.severity, 12)} | ${clean(f.tool, 20)} | \`${clean(f.ruleId, 80)}\` | ${location(f)} | ${clean(f.title ?? f.message, 100)} | ${clean(f.fix ?? "-", 200)} |`,
     );
     const more = sorted.length > MAX_FINDING_ROWS ? `_${sorted.length - MAX_FINDING_ROWS} more not shown. See findings.json in the gate-aggregation artifact._` : "";
-    out.push(...tableOrNote("| Severity | Tool | Rule | Location | Message |\n| --- | --- | --- | --- | --- |", rows, more));
+    out.push(...tableOrNote("| Severity | Tool | Rule | Location | Message | Fix |\n| --- | --- | --- | --- | --- | --- |", rows, more));
   }
 
   // Findings already present in the base commit: listed, but they never block.
@@ -141,10 +141,10 @@ export function renderSummary({ status, findings = [], suppressed = [], existing
   if (known.length) {
     out.push("", "<details>", `<summary>Existing findings (${known.length}): already in the base, not blocking</summary>`, "");
     const rows = known.slice(0, MAX_EXISTING_ROWS).map(
-      (f) => `| ${clean(f.severity, 12)} | ${clean(f.tool, 20)} | \`${clean(f.ruleId, 80)}\` | ${location(f)} | ${clean(f.title ?? f.message, 100)} |`,
+      (f) => `| ${clean(f.severity, 12)} | ${clean(f.tool, 20)} | \`${clean(f.ruleId, 80)}\` | ${location(f)} | ${clean(f.title ?? f.message, 100)} | ${clean(f.fix ?? "-", 200)} |`,
     );
     const more = known.length > MAX_EXISTING_ROWS ? `_${known.length - MAX_EXISTING_ROWS} more not shown._` : "";
-    out.push(...tableOrNote("| Severity | Tool | Rule | Location | Message |\n| --- | --- | --- | --- | --- |", rows, more));
+    out.push(...tableOrNote("| Severity | Tool | Rule | Location | Message | Fix |\n| --- | --- | --- | --- | --- | --- |", rows, more));
     out.push("", "</details>");
   }
 

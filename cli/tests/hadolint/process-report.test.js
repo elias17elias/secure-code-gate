@@ -29,6 +29,7 @@ test("normalizes a Hadolint finding to the unified Finding schema", () => {
         originalSeverity: "warning",
         title: "DL3006",
         message: "Always tag the version of an image explicitly.",
+        fix: "Tag the base image with an explicit version. See https://github.com/hadolint/hadolint/wiki/DL3006",
         file: "containers/Dockerfile",
         line: 4,
         metadata: { column: 1 },

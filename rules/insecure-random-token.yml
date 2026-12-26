@@ -9,6 +9,7 @@ rules:
       source. Use a cryptographically secure source such as crypto.randomBytes()
       or crypto.randomUUID() instead.
     metadata:
+      remediation: "Generate tokens with crypto.randomBytes or crypto.randomUUID."
       short_description: Security-sensitive value uses Math.random() or a millisecond timestamp source.
       category: security
       cwe:

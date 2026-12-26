@@ -59,6 +59,7 @@ test("normalizes a package vulnerability and preserves relevant metadata", () =>
     sourceDirectory: "/workspace/project",
   });
 
+  assert.match(finding.fix, /^Upgrade github\.com\/gogo\/protobuf to a fixed version: 1\.3\.2/);
   assert.deepEqual(finding, {
     tool: "osv-scanner",
     ruleId: "GHSA-c3h9-896r-86jm",
@@ -69,6 +70,7 @@ test("normalizes a package vulnerability and preserves relevant metadata", () =>
       "An issue was discovered in GoGo Protobuf before 1.3.2. " +
       "plugin/unmarshal/unmarshal.go lacks certain index validation, " +
       'aka the "skippy peanut butter" issue.',
+    fix: finding.fix, // checked above
     file: "go.mod",
     line: null,
     metadata: {

@@ -113,6 +113,7 @@ export function processGitleaksReport(report) {
     originalSeverity: null,
     title: finding.description,
     message: finding.description,
+    fix: "Revoke and rotate the secret, remove it from the code, and load it from a secret store.",
     file: finding.file,
     line: finding.start_line,
     metadata: {

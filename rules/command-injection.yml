@@ -8,6 +8,7 @@ rules:
       Untrusted HTTP request data reaches a child_process command executed by a
       shell. Avoid building commands from request data and disable shell execution.
     metadata:
+      remediation: "Use execFile or spawn with an argument list and no shell, and allow-list the input."
       short_description: Untrusted HTTP request data reaches a child_process command executed by a shell.
       category: security
       cwe:
