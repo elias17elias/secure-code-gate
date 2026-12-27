@@ -115,7 +115,7 @@ test("does not match different ecosystems", () => {
   });
 });
 
-test("does not use package version when matching", () => {
+test("treats a different vulnerable version as new", () => {
   const prFinding = finding({
     packageVersion: "2.0.0",
     packageUrl: "pkg:npm/example-package@2.0.0",
@@ -126,8 +126,8 @@ test("does not use package version when matching", () => {
   });
 
   assert.deepEqual(compareOSVFindings([prFinding], [baseFinding]), {
-    newFindings: [],
-    existingFindings: [prFinding],
+    newFindings: [prFinding],
+    existingFindings: [],
   });
 });
 

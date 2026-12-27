@@ -92,6 +92,10 @@ function normalizeFinding(finding, side, index) {
     finding.metadata.packageName,
     `${path}.metadata.packageName`,
   );
+  const packageVersion = requiredIdentityString(
+    finding.metadata.packageVersion,
+    `${path}.metadata.packageVersion`,
+  );
   const aliases = finding.metadata.aliases;
   if (
     !ADVISORY_ID_PATTERN.test(ruleId) ||
@@ -121,7 +125,7 @@ function normalizeFinding(finding, side, index) {
 
   return {
     finding,
-    packageIdentity: `${ecosystem.toLowerCase()}\0${packageName}`,
+    packageIdentity: `${ecosystem.toLowerCase()}\0${packageName}\0${packageVersion}`,
     packageUrl,
     advisoryIds,
   };
