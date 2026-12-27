@@ -122,6 +122,7 @@ async function runScanner(sourcePath, rulesDirectory, reportPath, dependencies) 
         rulesDirectory,
         "--no-rewrite-rule-ids",
         "--strict",
+        "--disable-nosem",
         "--json",
         "--output",
         reportPath,

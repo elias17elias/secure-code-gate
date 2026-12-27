@@ -100,6 +100,7 @@ test("runs Semgrep with the custom rules and shell disabled", async () => {
     "/repo/rules",
     "--no-rewrite-rule-ids",
     "--strict",
+    "--disable-nosem",
     "--json",
     "--output",
     "/system-temp/secure-code-gate-semgrep-test/report.json",
